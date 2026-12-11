@@ -170,7 +170,6 @@ def _install(ysp: ModuleType, hk: ModuleType) -> None:
     hk.configure(
         get_meta=ysp.global_channel_dir.get_meta,
         log_fn=ysp.log,
-        urlopen=ysp.robust_urlopen,
         ua=ysp.UA,
         epg_get=None,
         epg_tz=None,

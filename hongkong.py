@@ -22,6 +22,8 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from urllib.request import urlopen as default_urlopen
+
 
 # ==========================================
 # 频道定义
@@ -89,12 +91,12 @@ class TokenExpired(Exception):
     """官网返回 status=10005，表示 Token 已失效。"""
 
 
-def configure(*, get_meta, log_fn, urlopen, ua, epg_get=None, epg_tz=None):
+def configure(*, get_meta, log_fn, urlopen=None, ua, epg_get=None, epg_tz=None):
     """主程序启动时调用一次，注入频道目录、日志与网络函数。"""
     global _get_meta, _log, _urlopen, _ua, _epg_get, _epg_tz
     _get_meta = get_meta
     _log = log_fn
-    _urlopen = urlopen
+    _urlopen = urlopen if urlopen is not None else default_urlopen
     _ua = ua
     if epg_get is not None:
         _epg_get = epg_get
