@@ -1,7 +1,6 @@
-
 services:
   ysp-live:
-    image: ysp-live:9.8
+    image: ysp-live:20261127-TMXK
     build:
       context: .
       network: host
