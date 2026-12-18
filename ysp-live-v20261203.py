@@ -2618,14 +2618,16 @@ def _bk_http_open (url :str ,headers :dict |None =None ,accept :str ='*/*',metho
         return status ,hdrs ,current_url ,body 
     raise http .client .HTTPException ('too many redirects')
 _ORIG_BK_HTTP_OPEN =_bk_http_open 
-def _bk_fetch_ts_via_ranges (url :str ,headers :dict |None =None ,timeout :float =6.0 ,initial_buf :bytes =b'',total_len :int |None =None ,max_bytes :int =35 *1024 *1024 ,base_headers =None ):
+def _bk_fetch_ts_via_ranges (url :str ,headers :dict |None =None ,timeout :float =6.0 ,initial_buf :bytes =b'',total_len :int |None =None ,max_bytes :int =35 *1024 *1024 ,base_headers =None ,alt_url :str |None =None ):
     buf =bytearray (initial_buf )
     # 实测回看 CDN 对整段 GET 常在 200-500KB 处重置连接，且短时间高频请求会被限流；
-    # 用 512KB Range + 请求间隔，失败时自动减半步长并退避重试
+    # 用 512KB Range + 请求间隔，失败时自动减半步长、退避重试并切换备用 host
     step_size =524288 
     cur_step =step_size 
     out_hdrs =dict (base_headers .items ())if base_headers and hasattr (base_headers ,'items')else {}
     retries =0 
+    cur_url =url 
+    alt_url =alt_url if (alt_url and alt_url !=url )else None 
     for _step in range (160 ):
         if total_len is not None and len (buf )>=total_len :
             break 
@@ -2636,7 +2638,7 @@ def _bk_fetch_ts_via_ranges (url :str ,headers :dict |None =None ,timeout :float
         end_b =min (total_len -1 ,len (buf )+cur_step -1 )if total_len is not None else (len (buf )+cur_step -1 )
         r_spec =f'bytes={len (buf )}-{end_b }'
         try :
-            st ,rh ,final_u ,chunk =_bk_http_open (url ,headers ,'*/*','GET',timeout =timeout ,range_header =r_spec ,max_bytes =max_bytes )
+            st ,rh ,final_u ,chunk =_bk_http_open (cur_url ,headers ,'*/*','GET',timeout =timeout ,range_header =r_spec ,max_bytes =max_bytes )
         except urllib .error .HTTPError as e :
             code =getattr (e ,'code',0 )
             try :
@@ -2657,14 +2659,18 @@ def _bk_fetch_ts_via_ranges (url :str ,headers :dict |None =None ,timeout :float
             retries +=1 
             if retries >5 :
                 raise 
-            cur_step =max (131072 ,cur_step //2 )
+            if alt_url :
+                cur_url =alt_url if cur_url ==url else url 
+            cur_step =max (65536 ,cur_step //2 )
             time .sleep (0.08 *retries )
             continue 
         except (http .client .HTTPException ,OSError ):
             retries +=1 
             if retries >5 :
                 raise 
-            cur_step =max (131072 ,cur_step //2 )
+            if alt_url :
+                cur_url =alt_url if cur_url ==url else url 
+            cur_step =max (65536 ,cur_step //2 )
             time .sleep (0.08 *retries )
             continue 
         if st ==200 and len (buf )==0 :
@@ -4178,6 +4184,7 @@ def bk_refresh (ch ,is_foreground :bool =True ,force_timeshift_live :bool =False
                             _bk_near_live_until =time .monotonic ()+300.0 
                         ch .bk_playlist =merged 
                         ch .last_error =''
+                    _bk_prefetch_playlist (ch ,1 )
                     return True 
                 except urllib .error .HTTPError as e :
                     last_err ='HTTPError: HTTP %s'%e .code 
@@ -4455,6 +4462,112 @@ def fetch_upstream_engine_playlist (canonical :str ,host :str ,proto :str ='http
         except Exception :
             pass 
     return None 
+_bk_prefetch_lock =threading .Lock ()
+_bk_prefetch_inflight ={}  # (slug, key) -> threading.Event
+
+def _bk_seg_key_from_uri (uri :str ):
+    m =re .search (r'/bk/[\w-]+/([a-f0-9]{64})\.ts$',uri or '')
+    return m .group (1 )if m else None 
+
+def _bk_prefetch_segment (slug :str ,key :str ):
+    """后台预取单个 BK 分片并写入内存缓存；同一 (slug,key) 只会有一次上游请求。"""
+    ch =CHANNEL_MAP .get (slug )
+    if ch is None :
+        return 
+    with _bk_prefetch_lock :
+        if (slug ,key )in _bk_prefetch_inflight :
+            return 
+        ev =threading .Event ()
+        _bk_prefetch_inflight [(slug ,key )]=ev 
+    try :
+        with ch .lock :
+            seg =ch .bk_segments .get (key )
+        if not seg or time .monotonic ()>=seg [2 ]:
+            return 
+        seg_url ,seg_headers =seg [0 ],seg [1 ]
+        alts =seg [3 ]if len (seg )>3 and isinstance (seg [3 ],(list ,tuple ))else ()
+        alt_url =None 
+        for au in alts :
+            if urllib .parse .urlsplit (au )[:2 ]!=urllib .parse .urlsplit (seg_url )[:2 ]:
+                alt_url =au 
+                break 
+        bk_cache_key =f'bkseg:{slug }:{key }'
+        if global_ts_cache .get (seg_url )or global_ts_cache .get (bk_cache_key ):
+            return 
+        data =None 
+        try :
+            st ,rh ,_fu ,body =_bk_http_open (seg_url ,seg_headers ,'*/*','GET',timeout =3.0 )
+            if body and len (body )>=32768 and (not seg_url .split ('?',1 )[0 ].lower ().endswith ('.ts')or body [0 ]==0x47 ):
+                data =body 
+        except Exception :
+            data =None 
+        if data is None :
+            try :
+                st ,rh ,_fu ,body =_bk_fetch_ts_via_ranges (seg_url ,seg_headers ,timeout =5.0 ,alt_url =alt_url )
+                if body and len (body )>=32768 and (not seg_url .split ('?',1 )[0 ].lower ().endswith ('.ts')or body [0 ]==0x47 ):
+                    data =body 
+            except Exception :
+                data =None 
+        if data :
+            out_h ={'Content-Type':'video/mp2t','Content-Length':str (len (data ))}
+            global_ts_cache .set (seg_url ,data ,out_h )
+            global_ts_cache .set (bk_cache_key ,data ,out_h )
+    finally :
+        with _bk_prefetch_lock :
+            _bk_prefetch_inflight .pop ((slug ,key ),None )
+        ev .set ()
+
+def _bk_prefetch_keys (ch ,keys ):
+    if not ch or not keys :
+        return 
+    if time .time ()-getattr (ch ,'last_access',0 )>8.0 :
+        return 
+    for k in keys :
+        if not k :
+            continue 
+        with _bk_prefetch_lock :
+            busy =(ch .slug ,k )in _bk_prefetch_inflight 
+        if busy :
+            continue 
+        threading .Thread (target =_bk_prefetch_segment ,args =(ch .slug ,k ),daemon =True ,name ='bk-prefetch').start ()
+
+def _bk_prefetch_playlist (ch ,ahead =2 ):
+    """播放列表下发时预取最前面 1-2 个分片，缩短起播等待。"""
+    try :
+        with ch .lock :
+            win =list (ch .bk_window )
+        keys =[]
+        for item in win [:ahead ]:
+            k =_bk_seg_key_from_uri (item [0 ])
+            if k :
+                keys .append (k )
+        _bk_prefetch_keys (ch ,keys )
+    except Exception :
+        pass 
+
+def _bk_prefetch_next (slug :str ,key :str ,ahead =2 ):
+    """当前分片下发后，预取窗口里紧随其后的分片。"""
+    ch =CHANNEL_MAP .get (slug )
+    if ch is None :
+        return 
+    try :
+        with ch .lock :
+            win =list (ch .bk_window )
+        keys =[]
+        found =False 
+        for item in win :
+            if not found :
+                if _bk_seg_key_from_uri (item [0 ])==key :
+                    found =True 
+                continue 
+            k =_bk_seg_key_from_uri (item [0 ])
+            if k :
+                keys .append (k )
+                if len (keys )>=ahead :
+                    break 
+        _bk_prefetch_keys (ch ,keys )
+    except Exception :
+        pass 
 class Handler (BaseHTTPRequestHandler ):
     server_version = f'ysp-live/{__version__}'
     timeout = 30
@@ -4493,6 +4606,8 @@ class Handler (BaseHTTPRequestHandler ):
             log(f'[{ch.slug}] 直播播放列表已自动切换到高码率')
         headers['X-YSP-Source'] = source
         self._send(200, playlist, 'application/vnd.apple.mpegurl', head_only=head_only, extra_headers=headers)
+        if source == 'bk' and not head_only:
+            _bk_prefetch_playlist(ch)
 
     def _send_bk_segment (self ,slug :str ,key :str ,head_only :bool ):
         ch =CHANNEL_MAP .get (slug )
@@ -4509,6 +4624,10 @@ class Handler (BaseHTTPRequestHandler ):
         range_header =self .headers .get ('Range')
         bk_cache_key =f'bkseg:{slug }:{key }'
         if not range_header and not head_only :
+            with _bk_prefetch_lock :
+                pref_ev =_bk_prefetch_inflight .get ((slug ,key ))
+            if pref_ev is not None :
+                pref_ev .wait (8.0 )
             cached_item =global_ts_cache .get (seg_url )or global_ts_cache .get (bk_cache_key )
             if cached_item is not None :
                 cached_bytes ,cached_headers =cached_item 
@@ -4526,6 +4645,7 @@ class Handler (BaseHTTPRequestHandler ):
                     self .send_header ('Cache-Control','public, max-age=300')
                     self .end_headers ()
                     self .wfile .write (cached_bytes )
+                    _bk_prefetch_next (slug ,key )
                     return 
                 except ConnectionError :
                     return 
@@ -4545,6 +4665,7 @@ class Handler (BaseHTTPRequestHandler ):
         targets =sorted (targets [:5 ],key =lambda item :1 if _bk_is_host_penalized (urllib .parse .urlsplit (item [0 ])[:2 ])else 0 )
         unique_seg_hosts =max (1 ,len ({urllib .parse .urlsplit (tu )[:2 ]for tu ,_ in targets }))
         saw_incomplete =False 
+        partial_buf =b'' 
         real_up_seg =(_bk_http_open is _ORIG_BK_HTTP_OPEN and bk_playurls is _ORIG_BK_PLAYURLS and urllib .request .urlopen is _ORIG_URLOPEN )
         for attempt ,(target_u ,target_hdrs )in enumerate (targets ):
             if attempt >0 and _is_socket_closed (self .connection ):
@@ -4552,7 +4673,12 @@ class Handler (BaseHTTPRequestHandler ):
             try :
                 seg_timeout =2.5 if head_only else (3.5 if (attempt ==0 and unique_seg_hosts >1 )else (6.0 if attempt <len (targets )-1 else 10.0 ))
                 if attempt >=unique_seg_hosts and saw_incomplete and not range_header and not head_only and _bk_http_open is _ORIG_BK_HTTP_OPEN :
-                    status ,resp_headers ,_final_u ,data =_bk_fetch_ts_via_ranges (target_u ,target_hdrs ,timeout =5.0 )
+                    range_alt =None 
+                    for au in alt_urls :
+                        if urllib .parse .urlsplit (au )[:2 ]!=urllib .parse .urlsplit (target_u )[:2 ]:
+                            range_alt =au 
+                            break 
+                    status ,resp_headers ,_final_u ,data =_bk_fetch_ts_via_ranges (target_u ,target_hdrs ,timeout =5.0 ,initial_buf =partial_buf ,alt_url =range_alt )
                 else :
                     status ,resp_headers ,_final_u ,data =_bk_http_open (target_u ,target_hdrs ,'*/*',method ,timeout =seg_timeout ,range_header =range_header )
                 pass_headers ={}
@@ -4591,6 +4717,7 @@ class Handler (BaseHTTPRequestHandler ):
                     self .wfile .write (data )
                 except ConnectionError :
                     pass 
+                _bk_prefetch_next (slug ,key )
                 return 
             except urllib .error .HTTPError as exc :
                 with exc :
@@ -4609,6 +4736,8 @@ class Handler (BaseHTTPRequestHandler ):
             except (http .client .HTTPException ,OSError )as exc :
                 # 连接重置/截断都说明整段 GET 不可靠，后续尝试改用 Range 分段续传
                 saw_incomplete =True 
+                if isinstance (exc ,http .client .IncompleteRead )and exc .partial :
+                    partial_buf =bytes (exc .partial )
                 if attempt <len (targets )-1 :
                     time .sleep (delays [attempt ])
                     continue 
