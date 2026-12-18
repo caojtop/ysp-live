@@ -65,7 +65,7 @@ fetch_source() {
     SOURCE_DIR="$TMP_DIR/ysp-live-main"
     [ -f "$SOURCE_DIR/Dockerfile" ] || { say "错误：下载的项目中缺少 Dockerfile。"; return 1; }
     [ -f "$SOURCE_DIR/docker-compose.yml" ] || { say "错误：下载的项目中缺少 docker-compose.yml。"; return 1; }
-    [ -f "$SOURCE_DIR/ysp-live-v20261203.py" ] || { say "错误：下载的项目中缺少主程序文件。"; return 1; }
+    [ -f "$SOURCE_DIR/ysp-live-v20261125.py" ] || { say "错误：下载的项目中缺少主程序文件。"; return 1; }
     [ -f "$SOURCE_DIR/install.sh" ] || say "提示：下载包中未包含 install.sh。"
     return 0
 }

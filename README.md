@@ -121,15 +121,17 @@ YSP_HSJ_TOKEN=你的token
 
 ## 版本与回退
 
-当前版本：`20261203-TMXK`。上一版本已完整保留，随时可以切回：
+当前版本：`20261127-TMXK`（央视频/卫视逻辑回退到 v20261125 原版，保留华视界海外扩展、台标与节目单）。
 
-- **GitHub 备份**：标签 `v20261125-hsj` / 分支 `backup/v20261125-hsj`
+- **GitHub 备份**：
+  - 标签 `v20261203-TMXK`：20261203 B+ 版本（含海外中转/台标/节目单）
+  - 标签 `v20261125-hsj` / 分支 `backup/v20261125-hsj`：最初的原版（基础华视界）
 - **一键脚本**：更新时旧版本会自动备份到 `/root/ysp-live/project-old-*`，在安装脚本菜单选 `7) 回退到上一版本` 即可切回。
 - **git 部署**：
 
 ```sh
 git fetch --tags
-git checkout v20261125-hsj -- .   # 切回上一版本
+git checkout v20261203-TMXK -- .  # 切到 20261203 B+ 版本
 docker compose up -d --build
 
 git checkout main -- .            # 再切回最新版本
