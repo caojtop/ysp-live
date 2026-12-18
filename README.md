@@ -59,13 +59,6 @@ sh -c "$(wget -O- https://raw.githubusercontent.com/tmxk2020/ysp-live/main/insta
 - **Telegram 频道**：[TMXKの分享](https://t.me/tmxktg)
 - **项目源码**：[GitHub - tmxk2020/ysp-live](https://github.com/tmxk2020/ysp-live)
 
-<details>
-<summary><sub>特别鸣谢</sub></summary>
-
-<sub>感谢 Gary's Club 提供交流与支持：[Telegram 群组](https://t.me/+rgxyQeDLtjcxM2U1)</sub>
-
-</details>
-
 ## 华视界扩展线路（可选）
 
 默认不启用，原有 64 路央视频/卫视逻辑保持不变；配置 `YSP_HSJ_TOKEN` 后，`/all.m3u` 末尾会额外追加华视界分组频道，海外分组另有独立订阅 `/overseas.m3u`。国内频道直连，海外分组自动经网关中转，换台互不影响。
@@ -121,6 +114,8 @@ YSP_HSJ_TOKEN=你的token
 - **国内补充**：大陸頻道、地方頻道（含各大卫视）
 - **专题**：體育頻道、電影頻道、紀實頻道、少兒頻道、新聞頻道、音樂佛教
 - **海外**：韩国、日本、马来、印度、英国、泰国、加拿大、俄罗斯、新加坡
+
+频道附带台标，港澳台、大陆及专题分组已接入节目单（以实际匹配为准）。
 
 > 海外频道能否正常播放取决于你的网络环境。
 

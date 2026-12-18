@@ -3393,9 +3393,23 @@ def huashijie_m3u_lines (proto :str ,host :str ,group_filter =None ,overseas_onl
             if _hsj .is_dead (ch ['slug']):
                 continue
             cname =ch ['name']
-            out .append (f'#EXTINF:-1 tvg-id="{ch ["slug"]}" tvg-name="{cname }" group-title="{gname}",{cname }')
+            # 匹配到 CCSH 节目单时用其数字 id，否则沿用 slug（播放器无对应节目单，不影响播放）
+            tid =ch .get ('epg')or ch ['slug']
+            # 匹配到 CCSH 台标时指向网关本地缓存路由，未匹配则不输出 tvg-logo
+            logo_attr =f' tvg-logo="{proto }://{host }/hsj_logo/{ch ["slug"]}.png"'if ch .get ('logo')else ''
+            out .append (f'#EXTINF:-1 tvg-id="{tid }" tvg-name="{cname }"{logo_attr } group-title="{gname }",{cname }')
             out .append (f'{proto }://{host }/{ch ["slug"]}.m3u8')
     return out
+
+
+def build_m3u_header (proto :str ,host :str ,with_hsj_epg :bool =False )->str :
+    url_tvg ='https://epg.zsdc.eu.org/t.xml.gz,https://epg.pw/xmltv/epg_CN.xml.gz'
+    x_tvg ='https://epg.zsdc.eu.org/t.xml.gz'
+    if with_hsj_epg :
+        local_epg =f'{proto }://{host }/hsj_epg.xml'
+        url_tvg =url_tvg +','+local_epg 
+        x_tvg =x_tvg +','+local_epg 
+    return f'#EXTM3U url-tvg="{url_tvg }" x-tvg-url="{x_tvg }"'
 
 
 def get_channel_group (slug :str )->str :
@@ -4392,7 +4406,8 @@ class Handler (BaseHTTPRequestHandler ):
             self .send_header ('Content-Type',ctype )
             self .send_header ('Content-Length',str (len (data )))
             self .send_header ('Access-Control-Allow-Origin','*')
-            self .send_header ('Cache-Control','no-cache, no-store, max-age=0')
+            if not (extra_headers and any (k .lower ()=='cache-control'for k in extra_headers )):
+                self .send_header ('Cache-Control','no-cache, no-store, max-age=0')
             if extra_headers :
                 for k ,v in extra_headers .items ():
                     self .send_header (k ,v )
@@ -4935,6 +4950,31 @@ class Handler (BaseHTTPRequestHandler ):
                     except OSError :
                         self ._send (404 ,'not found\n',head_only =head_only )
                     return 
+        if path .startswith ('/hsj_logo/')and path .endswith ('.png'):
+            fname =path [len ('/hsj_logo/'):]
+            hsj_logo =None 
+            if _hsj and _hsj .enabled ()and re .fullmatch (r'hsj_[0-9a-f]+\.png',fname ):
+                try :
+                    hsj_logo =_hsj .logo_bytes (fname [:-4 ])
+                except Exception :
+                    hsj_logo =None 
+            if hsj_logo :
+                self ._send (200 ,hsj_logo ,'image/png',head_only =head_only ,extra_headers ={'Cache-Control':'public, max-age=86400'})
+            else :
+                self ._send (404 ,'not found\n',head_only =head_only )
+            return 
+        if path =='/hsj_epg.xml':
+            hsj_epg =None 
+            if _hsj and _hsj .enabled ():
+                try :
+                    hsj_epg =_hsj .epg_xml ()
+                except Exception :
+                    hsj_epg =None 
+            if hsj_epg :
+                self ._send (200 ,hsj_epg ,'application/xml; charset=utf-8',head_only =head_only ,extra_headers ={'Cache-Control':'public, max-age=600'})
+            else :
+                self ._send (404 ,'not found\n',head_only =head_only )
+            return 
         if path =='/health':
             now =time .time ()
             if resolver :
@@ -4966,7 +5006,7 @@ class Handler (BaseHTTPRequestHandler ):
             "channels":len (global_channel_dir .unique_channels ()),
             "ts_cache":cache_info ,
             "huashijie":(_hsj .status ()if _hsj else {"provider":"huashijie","enabled":False}),
-            "routes":["/","/all.m3u","/overseas.m3u","/diag","/health","/<channel>.m3u8","/hsj_<id>.m3u8","/proxy.ts"]
+            "routes":["/","/all.m3u","/overseas.m3u","/diag","/health","/<channel>.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/proxy.ts"]
             }
             self ._send (200 ,json .dumps (health_data ,ensure_ascii =False ,indent =2 ),'application/json; charset=utf-8',head_only =head_only )
             return 
@@ -4978,8 +5018,11 @@ class Handler (BaseHTTPRequestHandler ):
             target_group =qs .get ('group',[None ])[0 ]
             k4_val =qs .get ('k4',['0'])[0 ].lower ()
             only_4k =k4_val in ('1','true','yes')
+            lines_mode =qs .get ('lines',['all'])[0 ].lower ()
+            hsj_on =qs .get ('hsj',['1'])[0 ].lower ()not in ('0','false','no','off')
+            include_hsj =bool (_hsj and _hsj .enabled ()and hsj_on and not only_4k and lines_mode not in ('main','0','no','off'))
             lines =[
-            '#EXTM3U url-tvg="https://epg.zsdc.eu.org/t.xml.gz,https://epg.pw/xmltv/epg_CN.xml.gz" x-tvg-url="https://epg.zsdc.eu.org/t.xml.gz"',
+            build_m3u_header (proto ,host ,include_hsj ),
             '#EXT-X-APTV-PREVIEW: FALSE',
             '#EXT-X-APTV-LATENCY: FALSE',
             '#EXT-X-APTV-LOGO: FALSE'
@@ -5001,10 +5044,8 @@ class Handler (BaseHTTPRequestHandler ):
                     attrs +=' catchup="append" catchup-days="7" catchup-source="?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"'
                 lines .append (f'#EXTINF:-1{attrs },{name }')
                 lines .append (f'{proto }://{host }/{slug }.m3u8')
-            lines_mode =qs .get ('lines',['all'])[0 ].lower ()
-            if lines_mode not in ('main','0','no','off')and not only_4k :
-                if qs .get ('hsj',['1'])[0 ].lower ()not in ('0','false','no','off'):
-                    lines .extend (huashijie_m3u_lines (proto ,host ,target_group ))
+            if include_hsj :
+                lines .extend (huashijie_m3u_lines (proto ,host ,target_group ))
             self ._send (200 ,'\n'.join (lines )+'\n','application/vnd.apple.mpegurl',head_only =head_only )
             return 
         if path =='/overseas.m3u':
@@ -5016,7 +5057,7 @@ class Handler (BaseHTTPRequestHandler ):
             proto =raw_proto if raw_proto in ('http','https')else 'http'
             qs2 =urllib .parse .parse_qs (parts .query )
             lines =[
-            '#EXTM3U url-tvg="https://epg.zsdc.eu.org/t.xml.gz,https://epg.pw/xmltv/epg_CN.xml.gz" x-tvg-url="https://epg.zsdc.eu.org/t.xml.gz"',
+            build_m3u_header (proto ,host ,True ),
             '#EXT-X-APTV-PREVIEW: FALSE',
             '#EXT-X-APTV-LATENCY: FALSE',
             '#EXT-X-APTV-LOGO: FALSE'
@@ -5057,7 +5098,7 @@ class Handler (BaseHTTPRequestHandler ):
                 info .append (f'Slot 0 心跳日志: {s0_hb_err }')
             if _hsj :
                 _hsj_st =_hsj .status ()
-                info .append (f"华视界扩展线路: {'已启用' if _hsj_st ['enabled'] else '未配置 YSP_HSJ_TOKEN'}, 分组 {_hsj_st ['groups']} 个, 频道 {_hsj_st ['channels']} 路, 无信号隐藏 {_hsj_st ['dead_hidden']} 路, 中转模式={_hsj_st .get ('relay_mode','off')}, 已屏蔽分组 {_hsj_st ['filtered_groups']} 个/频道 {_hsj_st ['filtered_channels']} 路, 错误={_hsj_st ['last_error'] or '无'}")
+                info .append (f"华视界扩展线路: {'已启用' if _hsj_st ['enabled'] else '未配置 YSP_HSJ_TOKEN'}, 分组 {_hsj_st ['groups']} 个, 频道 {_hsj_st ['channels']} 路, 无信号隐藏 {_hsj_st ['dead_hidden']} 路, 台标 {_hsj_st .get ('logo_matched',0)} 路, 节目单 {_hsj_st .get ('epg_matched',0)} 路, 中转模式={_hsj_st .get ('relay_mode','off')}, 已屏蔽分组 {_hsj_st ['filtered_groups']} 个/频道 {_hsj_st ['filtered_channels']} 路, 错误={_hsj_st ['last_error'] or '无'}")
             c_stats =global_ts_cache .stats ()
             info .append (f"分片内存缓存: 条目={c_stats ['count']}, 占用={c_stats ['size_mb']}MB, 命中率={c_stats ['hit_rate']} (命中:{c_stats ['hits']}/未中:{c_stats ['misses']})")
             info .append ('--- 频道状态列表 ---')
@@ -5611,8 +5652,11 @@ def main ():
         daemon_threads =True 
         request_queue_size =128 
     srv =_GatewayHTTPServer ((args .bind ,args .port ),Handler )
+    if _hsj :
+        if hasattr (_hsj ,'set_cache_dir'):
+            _hsj .set_cache_dir (os .path .join (data_dir ,'hsj-cache'))
     if _hsj and _hsj .enabled ():
-        threading .Thread (target =_hsj .catalog ,daemon =True ,name ='hsj-catalog').start ()
+        threading .Thread (target =getattr (_hsj ,'warm',_hsj .catalog ),daemon =True ,name ='hsj-catalog').start ()
     channels_count =len (global_channel_dir .unique_channels ())
     c_yangshi =len ([c for c in global_channel_dir .unique_channels ()if c ['group']=='央视'])
     c_weishi =len ([c for c in global_channel_dir .unique_channels ()if c ['group']=='卫视'])
