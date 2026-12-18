@@ -396,6 +396,11 @@ async function resolveChannelLive(slug) {
   if (!liveJson.data || !liveJson.data.playurl) {
     throw new Error('missing playurl');
   }
+  // 2026-12-19: get_live_info 里 encrypt=2 的线路（waibao/live-dtocnc 等）是 DRM 加扰流，
+  // 切片无法解码（FFmpeg 报错、VideoToolbox BadData、画面灰绿）。直接拒绝，避免把灰流交给播放器。
+  if (Number(liveJson.data.encrypt) === 2) {
+    throw new Error('DRM encrypted stream rejected (encrypt=2, cdn=' + (liveJson.data.cdn_name || 'unknown') + ')');
+  }
 
   let playurl = liveJson.data.playurl;
   if (liveJson.data.extended_param) {

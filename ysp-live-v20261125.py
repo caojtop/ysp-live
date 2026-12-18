@@ -38,7 +38,7 @@ try :
     from providers import huashijie as _hsj 
 except Exception :
     _hsj =None 
-__version__ = '20261127'
+__version__ = '20261128'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -1013,6 +1013,11 @@ class Resolver :
                 app_session .linked_channels .discard (ch_slug )
     def zap_debounced (self ,channel :str )->bool :
         if channel in TRUE_4K_CHANNELS :
+            return False 
+        # cctv11/12/14/15/16/17 的 JCE 时移只返回已失效的旧回看域名（liverecord.video.cloud.cctv.com）、
+        # BK 分片 403，没有可用的 1080p 兜底；换台防抖只会先返回 503 再等 10 秒，
+        # 因此这些频道跳过防抖，直接走设备协议高码率。
+        if channel in FORCE_BK and channel in BACKEND_CHANNELS :
             return False 
         try :
             debounce =float (getattr (self .args ,'zap_debounce',10.0 ))
@@ -2149,10 +2154,14 @@ QMF_CLIENT_VER =302070
 APP_ID ,QMF_APP_ID ,QMF_PLATFORM ,BIZ_ID =('1200013',10012 ,1 ,0 )
 CHAN_ID ='50001'
 JCE_COOLDOWN_SEC =10.25
-JCE_LIVE_PAST_SEC =120
-JCE_LIVE_FUTURE_SEC =900
-JCE_LIVE_SOFT_TTL_SEC =810
-JCE_LIVE_HARD_TTL_SEC =885
+# 2026-12-19 实测：时移接口只接受窗口长度 ≤30 秒、且终点落在当前时间附近的请求
+# （[now-30, now] 成功；[-31, 0] 及更早的 [-120, +900] 均返回空地址）。
+# 返回的是固定 30 秒 VOD 窗口（约 5 片、每片 5 秒、带 PROGRAM-DATE-TIME），
+# 因此窗口缓存只能短暂复用，需按限流节奏（约 10 秒 1 次）持续刷新获取新窗口。
+JCE_LIVE_PAST_SEC =29
+JCE_LIVE_FUTURE_SEC =0
+JCE_LIVE_SOFT_TTL_SEC =8.0
+JCE_LIVE_HARD_TTL_SEC =25.0
 JCE_CATCHUP_CACHE_TTL =60.0
 JCE_CATCHUP_CACHE_MAX =128
 _JCE_HEX32_RE =re .compile (r'^[0-9a-f]{32}$',re .IGNORECASE )
@@ -3127,6 +3136,7 @@ class Channel :
         self .jce_m3u8_url =''
         self .jce_url_soft_expire =0.0 
         self .jce_url_hard_expire =0.0 
+        self .jce_dead_host_until =0.0 
         self .active_sockets :set =set ()
         self .had_client =False 
         self .last_client_left_at =0.0 
@@ -3192,6 +3202,8 @@ def _parse_jce_playlist_segments (text :str ,base_url :str )->list :
 def jce_fetch (ch ,is_foreground :bool =False ):
     headers =_jce_playlist_headers ()
     cancel_check =(lambda :not ch .has_live_client ())if is_foreground else None
+    if time .time ()<ch .jce_dead_host_until :
+        raise DeadHostError ('dead cdn host')
     for attempt in range (2 ):
         now_f =time .time ()
         with ch .lock :
@@ -3207,15 +3219,24 @@ def jce_fetch (ch ,is_foreground :bool =False ):
             used_cached =True
         else :
             now_i =int (now_f )
-            m3u8_url =jce_timeshift_url (
-                ch .pid ,ch .sid ,
-                now_i -JCE_LIVE_PAST_SEC ,now_i +JCE_LIVE_FUTURE_SEC ,
-                ch .defn ,is_foreground =is_foreground ,cancel_check =cancel_check ,
-            )
+            try :
+                m3u8_url =jce_timeshift_url (
+                    ch .pid ,ch .sid ,
+                    now_i -JCE_LIVE_PAST_SEC ,now_i +JCE_LIVE_FUTURE_SEC ,
+                    ch .defn ,is_foreground =is_foreground ,cancel_check =cancel_check ,
+                )
+            except DeadHostError :
+                # cctv11/12/14/15/16/17 及三个剧场频道的时移地址固定返回已失效的旧回看域名，
+                # 记住 10 分钟，避免每次刷新都白等限流闸门。
+                with ch .lock :
+                    ch .jce_dead_host_until =time .time ()+600.0 
+                raise 
             with ch .lock :
                 ch .jce_m3u8_url =m3u8_url
-                ch .jce_url_soft_expire =now_f +JCE_LIVE_SOFT_TTL_SEC
-                ch .jce_url_hard_expire =now_f +JCE_LIVE_HARD_TTL_SEC
+                # 用拿到地址的时刻计算缓存期（等限流闸门的时间不应算进有效期）
+                now_ok =time .time ()
+                ch .jce_url_soft_expire =now_ok +JCE_LIVE_SOFT_TTL_SEC
+                ch .jce_url_hard_expire =now_ok +JCE_LIVE_HARD_TTL_SEC
             used_cached =False
         last_err =None
         for cand in _jce_playback_candidates (m3u8_url ):
@@ -3277,7 +3298,8 @@ def jce_refresh (ch ,is_foreground :bool =False ):
                     continue 
                 key =seg_key (url ,pdt )
                 if key in ch .segments :
-                    ch .segments [key ][3 ]=url 
+                    # 同一分片（pdt 相同）在不同窗口里的地址只差 starttime/endtime/svrtime 查询参数，
+                    # 分片内容不变且旧地址长期有效；保留首次地址，避免已下发播放列表中的分片 URL 变化。
                     continue 
                 if key in ch .seen_keys :
                     continue 
@@ -3359,6 +3381,14 @@ def refresh_once (ch ,is_foreground :bool =False ):
         except JceClientDisconnected:
             return False
         except Exception as jce_error:
+            with ch.lock:
+                has_jce_segments = bool(ch.segments)
+            if has_jce_segments:
+                # 已有可用分片时保留 JCE 线路：限流/临时异常只需等下一轮重试，
+                # 切到 BK（当前 403）或引擎（加扰灰流）反而会让正在播放的频道断流。
+                ch.last_error = ('JCE: %s' % (jce_error,))[:120]
+                log(f'[{ch.slug}] JCE 暂时不可用，保留现有分片等待重试: {type(jce_error).__name__}: {jce_error}', min_interval=10.0)
+                return False
             ch.mode = 'bk'
             log(f'[{ch.slug}] JCE 异常/限流，自动切换 bkliveinfo: {type(jce_error).__name__}: {jce_error}', min_interval=10.0)
             try:
@@ -3378,6 +3408,11 @@ def refresh_loop (ch ):
         build_playlist (ch ,holdback =True )
         time .sleep (REFRESH_INTERVAL )
     while time .time ()-ch .last_access <IDLE_TIMEOUT :
+        # JCE 时移接口按 IP 限流（约 10 秒 1 次）。已切走的频道在无人请求时暂停后台刷新，
+        # 避免闲置频道继续占用配额、拖慢当前正在观看频道的刷新与换台。
+        if ch.mode == 'jce' and (time .time ()-ch .last_access )>12.0 :
+            time .sleep (2.0 )
+            continue 
         ok =refresh_once (ch ,is_foreground =False )
         if ok :
             build_playlist (ch ,holdback =True )
@@ -3394,6 +3429,7 @@ def ensure_channel (ch ):
         else :
             thread_dead =ch .thread is None or not ch .thread .is_alive ()
             cache_stale =now -ch .last_ok >IDLE_TIMEOUT or (not ch .segments and (not ch .bk_playlist ))
+            jce_stale =ch.mode == 'jce' and bool (ch.segments) and (now - ch.last_ok) > 15.0
             if cache_stale :
                 ch .segments .clear ()
                 ch .order .clear ()
@@ -3403,7 +3439,7 @@ def ensure_channel (ch ):
                 need_fetch =True 
             else :
                 need_fetch =False 
-            if need_fetch or thread_dead :
+            if need_fetch or thread_dead or jce_stale :
                 ch ._starting =True 
             else :
                 return 
@@ -3413,6 +3449,9 @@ def ensure_channel (ch ):
     try :
         if need_fetch :
             coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =15.0 )
+        elif jce_stale :
+            # 已有旧分片可播：最多等 3 秒拿新窗口，拿不到就先用旧分片起播，后台继续刷新补齐。
+            coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =3.0 )
         with ch .lock :
             has_data =bool (ch .segments or ch .bk_playlist )
         if thread_dead and has_data :
@@ -3423,8 +3462,8 @@ def ensure_channel (ch ):
             ch ._starting =False 
 def build_playlist (ch ,holdback :bool =True ):
     with ch .lock :
-        if ch .mode =='bk':
-            res =ch .bk_playlist or None 
+        if ch.mode == 'bk' and ch.bk_playlist:
+            res =ch .bk_playlist 
             if res :
                 ch .last_built_playlist =res 
                 ch.last_built_source = 'bk'
@@ -3434,7 +3473,9 @@ def build_playlist (ch ,holdback :bool =True ):
         segs =[ch .segments [k ]for k in keys if k in ch .segments ]
     if not segs :
         return None 
-    if holdback and len (segs )>=4 :
+    # 30 秒时移窗口一次只有 4~5 片，缓冲不足 6 片时全部下发，避免首屏只剩 2~3 片；
+    # 稳定积累后再扣留最新 1 片作为抖动缓冲。
+    if holdback and len (segs )>=6 :
         display_segs =segs [:-1 ]
     else :
         display_segs =segs 
@@ -3957,6 +3998,14 @@ class Handler (BaseHTTPRequestHandler ):
                     return
                 except Exception as e :
                     log (f'[{canonical }] 时移获取失败: {e }，回退直播',min_interval =10.0 )
+            # cctv6 的伴生引擎线路走移动 CDN（YiDong, encrypt=0）是干净的直播流，
+            # 比 JCE 时移更实时、也不占用 JCE 的 IP 限流配额，优先使用；引擎不可用时再走 JCE。
+            if canonical == 'cctv6':
+                host =self .headers .get ('Host',f'localhost:{server_port }')
+                upstream_pl =fetch_upstream_engine_playlist (canonical ,host ,proto )
+                if upstream_pl and '#EXTM3U'in upstream_pl :
+                    self.send_live_playlist(ch, 'engine', upstream_pl, head_only)
+                    return 
             if canonical in active_backend_channels and resolver_ready ()and (resolver is not None ):
                 if not resolver .is_channel_in_cooldown (canonical ):
                     try :
