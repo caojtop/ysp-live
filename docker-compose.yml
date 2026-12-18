@@ -1,6 +1,6 @@
 services:
   ysp-live:
-    image: ysp-live:20261127-TMXK
+    image: ysp-live:20261203-TMXK
     build:
       context: .
       dockerfile: Dockerfile
@@ -17,9 +17,14 @@ services:
       - TZ=Asia/Shanghai
       - PYTHONUNBUFFERED=1
       - YSP_DATA_DIR=/app/data
+      # 换台防抖秒数：切台先出 1080p，停留超过该秒数才后台切高码率
+      - YSP_ZAP_DEBOUNCE=${YSP_ZAP_DEBOUNCE:-5}
       # 华视界扩展线路（港澳台/海外/体育/电影等），填 token 后启用；留空则关闭
       - YSP_HSJ_TOKEN=${YSP_HSJ_TOKEN:-}
-      - NODE_OPTIONS=--max-old-space-size=256 --optimize-for-size
+      # 海外分组经网关中转（国内直连 302）；off/0 关闭，all/1 全部中转
+      - YSP_HSJ_RELAY=${YSP_HSJ_RELAY:-overseas}
+      # 海外分组中转使用的 HTTP 代理（如 http://192.168.1.2:7890），留空直连
+      - YSP_HSJ_PROXY=${YSP_HSJ_PROXY:-}
     logging:
       driver: "json-file"
       options:

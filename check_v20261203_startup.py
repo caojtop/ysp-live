@@ -1,4 +1,4 @@
-"""Decode one video frame per channel from a running 20261125 subscription."""
+"""Decode one video frame per channel from a running 20261203 subscription."""
 import argparse
 import concurrent.futures
 import json
@@ -47,11 +47,11 @@ def main():
     base = args.base_url.rstrip("/")
     op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with op.open(base+"/health", timeout=8) as response:
-        if json.load(response).get("version") != "20261127":
-            ap.error("测试端口运行的不是 20261125")
+        if not str(json.load(response).get("version", "")).startswith("20261203"):
+            ap.error("测试端口运行的不是 20261203 版本")
     with op.open(base+"/all.m3u", timeout=8) as response:
         urls = [line.strip() for line in response.read().decode().splitlines()
-                if line.startswith(base+"/") and line.endswith(".m3u8")]
+                if line.startswith(base+"/") and line.endswith(".m3u8") and "/hsj_" not in line]
     slugs = {url.rsplit("/", 1)[1][:-5]: url for url in urls}
     unknown = set(args.channels)-slugs.keys()
     if not slugs or unknown:

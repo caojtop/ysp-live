@@ -28,6 +28,7 @@ show_links() {
     line
     say "ysp-live 服务地址"
     printf '  播放列表： http://%s:%s/all.m3u\n' "$ip_addr" "$PORT"
+    printf '  海外扩展： http://%s:%s/overseas.m3u（配置华视界 token 后可用）\n' "$ip_addr" "$PORT"
     printf '  健康检查： http://%s:%s/health\n' "$ip_addr" "$PORT"
     printf '  诊断页面： http://%s:%s/diag\n' "$ip_addr" "$PORT"
     line
@@ -64,7 +65,25 @@ fetch_source() {
     SOURCE_DIR="$TMP_DIR/ysp-live-main"
     [ -f "$SOURCE_DIR/Dockerfile" ] || { say "错误：下载的项目中缺少 Dockerfile。"; return 1; }
     [ -f "$SOURCE_DIR/docker-compose.yml" ] || { say "错误：下载的项目中缺少 docker-compose.yml。"; return 1; }
+    [ -f "$SOURCE_DIR/ysp-live-v20261203.py" ] || { say "错误：下载的项目中缺少主程序文件。"; return 1; }
     [ -f "$SOURCE_DIR/install.sh" ] || say "提示：下载包中未包含 install.sh。"
+    return 0
+}
+
+# 把命令行传入的华视界配置写入 .env，后续手动重启容器也不会丢
+persist_env_file() {
+    env_file="$PROJECT_DIR/.env"
+    for key in YSP_HSJ_TOKEN YSP_HSJ_PROXY YSP_HSJ_RELAY; do
+        eval "val=\${$key:-}"
+        [ -n "$val" ] || continue
+        if [ -f "$env_file" ] && grep -q "^$key=" "$env_file" 2>/dev/null; then
+            grep -v "^$key=" "$env_file" > "$env_file.tmp" 2>/dev/null
+            printf '%s=%s\n' "$key" "$val" >> "$env_file.tmp"
+            mv "$env_file.tmp" "$env_file"
+        else
+            printf '%s=%s\n' "$key" "$val" >> "$env_file"
+        fi
+    done
     return 0
 }
 
@@ -74,11 +93,14 @@ do_install() {
     mkdir -p "$ROOT_DIR" || return 1
     fetch_source || { say "错误：项目下载或解压失败，原有安装未作任何更改。"; return 1; }
 
-    # 用户数据独立备份，更新完成后再恢复。
+    # 用户数据与 .env 配置独立备份，更新完成后再恢复。
     OLD_PROJECT="$ROOT_DIR/project-old-$(date +%Y%m%d%H%M%S)"
     if [ -d "$DATA_DIR" ]; then
         mkdir -p "$ROOT_DIR/data-backup"
         cp -a "$DATA_DIR/." "$ROOT_DIR/data-backup/" 2>/dev/null
+    fi
+    if [ -f "$PROJECT_DIR/.env" ]; then
+        cp -a "$PROJECT_DIR/.env" "$ROOT_DIR/env-backup" 2>/dev/null
     fi
     if [ -d "$PROJECT_DIR" ]; then
         mv "$PROJECT_DIR" "$OLD_PROJECT" || return 1
@@ -91,6 +113,10 @@ do_install() {
         mkdir -p "$PROJECT_DIR/data"
         cp -a "$ROOT_DIR/data-backup/." "$PROJECT_DIR/data/" 2>/dev/null
     fi
+    if [ -f "$ROOT_DIR/env-backup" ] && [ ! -f "$PROJECT_DIR/.env" ]; then
+        cp -a "$ROOT_DIR/env-backup" "$PROJECT_DIR/.env" 2>/dev/null
+    fi
+    persist_env_file
     mkdir -p "$PROJECT_DIR/data"
     cd "$PROJECT_DIR" || return 1
 
@@ -131,6 +157,40 @@ do_install() {
     else
         say "容器已启动，但健康检查接口暂未响应，请查看运行日志。"
     fi
+    if [ -d "$OLD_PROJECT" ]; then
+        say "上一版本已自动备份到：$OLD_PROJECT（菜单 7 可一键回退）"
+    fi
+    show_links
+}
+
+do_rollback() {
+    command -v docker >/dev/null 2>&1 || { say "错误：未检测到 Docker。"; return 1; }
+    docker_compose_cmd || return 1
+    old_dir=$(ls -1dt "$ROOT_DIR"/project-old-* 2>/dev/null | head -n 1)
+    if [ -z "$old_dir" ] || [ ! -d "$old_dir" ]; then
+        say "没有找到可回退的旧版本备份（$ROOT_DIR/project-old-*）。"
+        return 1
+    fi
+    say "检测到上一版本备份：$old_dir"
+    printf '确认回退到该版本吗？[y/N]：'
+    read answer
+    case "$answer" in y|Y|yes|YES) ;; *) say "已取消操作。"; return 0 ;; esac
+    CUR_BACKUP="$ROOT_DIR/project-new-$(date +%Y%m%d%H%M%S)"
+    if [ -d "$PROJECT_DIR" ]; then
+        mv "$PROJECT_DIR" "$CUR_BACKUP" || return 1
+    fi
+    mv "$old_dir" "$PROJECT_DIR" || { [ -d "$CUR_BACKUP" ] && mv "$CUR_BACKUP" "$PROJECT_DIR"; return 1; }
+    cd "$PROJECT_DIR" || return 1
+    docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    if ! $COMPOSE up -d --build; then
+        say "错误：旧版本启动失败，正在恢复回退前的版本..."
+        rm -rf "$PROJECT_DIR"
+        [ -d "$CUR_BACKUP" ] && mv "$CUR_BACKUP" "$PROJECT_DIR"
+        cd "$PROJECT_DIR" && $COMPOSE up -d --build
+        return 1
+    fi
+    sleep 3
+    say "回退完成：已切换回上一版本。"
     show_links
 }
 
@@ -171,7 +231,8 @@ do_purge() {
     read answer
     [ "$answer" = "DELETE" ] || { say "已取消操作。"; return 0; }
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-    docker image rm "ysp-live:20261125-TMXK" >/dev/null 2>&1 || true
+    docker image rm "ysp-live:20261203-TMXK" >/dev/null 2>&1 || true
+    docker image rm "ysp-live:20261127-TMXK" >/dev/null 2>&1 || true
     cd / 2>/dev/null
     rm -rf "$ROOT_DIR"
     say "彻底卸载完成。"
@@ -188,9 +249,10 @@ menu() {
         say "4) 检查服务运行状态"
         say "5) 卸载程序（保留用户数据）"
         say "6) 彻底卸载（同时删除所有用户数据）"
+        say "7) 回退到上一版本（使用更新时自动保留的备份）"
         say "0) 退出"
         line
-        printf '请输入选项 [0-6]：'
+        printf '请输入选项 [0-7]：'
         read choice
         case "$choice" in
             1) do_install ;;
@@ -199,8 +261,9 @@ menu() {
             4) health_check ;;
             5) do_uninstall ;;
             6) do_purge ;;
+            7) do_rollback ;;
             0) say "已退出。"; return 0 ;;
-            *) say "无效选项，请输入 0-6。" ;;
+            *) say "无效选项，请输入 0-7。" ;;
         esac
     done
 }

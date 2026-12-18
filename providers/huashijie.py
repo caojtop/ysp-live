@@ -6,17 +6,28 @@
 行为要点（均为实测结论）：
 - 清单里约 1000 条线路，但**并发请求上游会被降级**：同时打太多，p3.php 会把 302 指向
   占位视频 d.jsy777.top/1119/jsy.mp4（16MB 的公告 mp4，不是直播）。串行请求时命中率正常。
-  所以 resolve() 对占位跳转做有限次重试，并在网关侧做短缓存，避免播放器并发打爆上游。
+  所以 resolve() 对占位跳转做有限次重试，并在网关侧做缓存，避免播放器并发打爆上游。
 - 真正的直播地址是 `http://23.237.228.134/stream/s_xxx/index.m3u8`：标准明文 HLS，无 EXT-X-KEY，
   分片是普通 MPEG-TS，不需要 Referer/UA，任何 IPTV 播放器可直接播。
 - token 属于用户凭据，不写进代码：通过环境变量 YSP_HSJ_URL（完整地址）或
   YSP_HSJ_TOKEN（配合默认地址）注入，也可放到 providers/huashijie.json（已 gitignore）。
 
+可选增强（20261203-TMXK）：
+- YSP_HSJ_PLAY_TTL：解析结果缓存秒数（默认 300，降低上游压力）。
+- YSP_HSJ_RELAY：海外分组是否经网关中转（默认 overseas = 海外中转、国内直连跳转；
+  1/all = 全部中转；0/off = 全部直连跳转）。
+- YSP_HSJ_PROXY：海外分组中转时使用的 HTTP 代理（如 http://127.0.0.1:7890）。
+  国内清单/解析/直连流一律不走代理，保证切国内海外互不影响。
+
 对外接口：
-    enabled()            -> bool
-    catalog(force=False) -> [{'name': 分类名, 'channels': [{'slug','name','url'}, ...]}, ...]
-    resolve(slug)        -> str   可直接播放的 m3u8 地址
-    status()             -> dict
+    enabled()                       -> bool
+    catalog(force=False)            -> [{'name': 分类名, 'channels': [{'slug','name','url'}, ...]}, ...]
+    resolve(slug)                   -> str   可直接播放的 m3u8 地址
+    is_overseas_group(group_name)   -> bool
+    should_relay(slug)              -> bool  该频道是否走网关中转
+    relay_playlist(slug, proto, host) -> str 经网关中转的重写后 m3u8
+    relay_segment(token)            -> bytes | None
+    status()                        -> dict
 """
 from __future__ import annotations
 
@@ -26,6 +37,7 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -37,12 +49,12 @@ UA = (
 TIMEOUT = 12.0
 CATALOG_TTL = 600.0          # 清单缓存 10 分钟
 CATALOG_FAIL_COOLDOWN = 60.0
-PLAY_TTL = 40.0              # 解析结果缓存 40 秒（减少上游压力，也让占位重试有兜底）
+PLAY_TTL = 300.0             # 解析结果缓存 5 分钟（可用 YSP_HSJ_PLAY_TTL 覆盖）
 PLACEHOLDER_HOST = 'jsy777'  # 占位/失效视频的跳转域名特征
 RESOLVE_ATTEMPTS = 4         # 遇到占位跳转时的重试次数
 RESOLVE_BACKOFF = 0.35
 # 与现有央视频主线路重复（51 路）或纯测试用的分组，默认不输出到订阅里
-SKIP_GROUPS = {'中国/China', '測試頻道_0799'}
+SKIP_GROUPS = {'中国/China', '中國/China', '測試頻道_0799'}
 # 分组名包含以下任一关键词时整组丢弃（防上游把成人/测试分组改名后混进来）
 GROUP_BLOCK_KEYWORDS = ('測試', '测试', '成人', '情色', '色情', '福利', '午夜', '寫真', '写真', '18禁', '限制級')
 # 频道名包含以下任一关键词时丢弃（兜底：上游把成人频道混进普通分组时也能拦掉）
@@ -54,7 +66,14 @@ ADULT_KEYWORDS = (
     'hentai', 'vivid red', 'redlight', 'babes tv', 'barely legal', 'erox', 'extasy',
     '松視', '香蕉台', '驚豔台', '彩虹e台', '潘朵啦',
 )
+# 海外分组关键词（简繁都列上），用于 /overseas.m3u 与海外中转判定
+OVERSEAS_GROUP_KEYWORDS = (
+    '韩国', '韓國', '日本', '马来', '馬來', '印度', '英国', '英國', '泰国', '泰國',
+    '加拿大', '俄罗斯', '俄羅斯', '新加坡',
+)
 DEAD_TTL = 1800.0            # 解析失败（占位视频）后从订阅隐藏的秒数，到期自动恢复重试
+RELAY_TTL = 900.0            # 中转地址登记有效期
+RELAY_MAX_URLS = 20000
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'huashijie.json')
 
 _lock = threading.Lock()
@@ -68,6 +87,10 @@ _slug_index = {}         # slug -> (channel_name, group_name, url)
 _last_error = ''
 _loaded_source = ''
 _filtered_stats = {'groups': 0, 'channels': 0}
+_opener_cache = {}       # proxy_key -> opener
+_relay_urls = {}         # token -> (url, expires_at, use_proxy)
+_relay_lock = threading.Lock()
+_relay_pl_cache = {}     # (slug, proto, host) -> (text, fetched_at)
 
 
 class HsjError(RuntimeError):
@@ -98,15 +121,76 @@ def enabled():
     return bool(url)
 
 
+def _play_ttl():
+    raw = os.environ.get('YSP_HSJ_PLAY_TTL', '').strip()
+    if raw:
+        try:
+            return max(15.0, float(raw))
+        except ValueError:
+            pass
+    return PLAY_TTL
+
+
+def _proxy_url():
+    proxy = os.environ.get('YSP_HSJ_PROXY', '').strip()
+    if proxy and '://' not in proxy:
+        proxy = 'http://' + proxy
+    return proxy
+
+
+def _relay_mode():
+    raw = os.environ.get('YSP_HSJ_RELAY', 'overseas').strip().lower()
+    if raw in ('0', 'off', 'false', 'no', 'none', 'disable', 'disabled'):
+        return 'off'
+    if raw in ('1', 'all', 'on', 'true', 'yes'):
+        return 'all'
+    return 'overseas'
+
+
+def is_overseas_group(group_name):
+    name = group_name or ''
+    return any(k in name for k in OVERSEAS_GROUP_KEYWORDS)
+
+
 def _slug(group, name):
     digest = hashlib.md5(('{}|{}'.format(group, name)).encode('utf-8')).hexdigest()
     return 'hsj_' + digest[:10]
 
 
+# 国内清单与解析固定直连（忽略系统代理环境变量），海外中转才按需走 YSP_HSJ_PROXY
+_direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_direct_no_redirect = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
+def _opener_for(use_proxy):
+    proxy = _proxy_url() if use_proxy else ''
+    key = proxy or '__direct__'
+    with _lock:
+        opener = _opener_cache.get(key)
+        if opener is None:
+            if proxy:
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({'http': proxy, 'https': proxy})
+                )
+            else:
+                opener = _direct_opener
+            if len(_opener_cache) > 8:
+                _opener_cache.clear()
+            _opener_cache[key] = opener
+        return opener
+
+
 def _fetch_list(url):
     req = urllib.request.Request(url, headers={'User-Agent': UA})
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        with _direct_opener.open(req, timeout=TIMEOUT) as resp:
             raw = resp.read()
     except Exception as exc:
         raise HsjError('%s: %s' % (type(exc).__name__, exc)) from None
@@ -242,18 +326,10 @@ def catalog(force=False):
     return _refresh_now(url, now)
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-_opener = urllib.request.build_opener(_NoRedirect)
-
-
 def _resolve_once(channel_url):
     """请求一次播放地址，返回 302 Location；遇到占位视频或失败返回空串。"""
     try:
-        resp = _opener.open(urllib.request.Request(channel_url, headers={'User-Agent': UA}), timeout=TIMEOUT)
+        resp = _direct_no_redirect.open(urllib.request.Request(channel_url, headers={'User-Agent': UA}), timeout=TIMEOUT)
         location = resp.headers.get('Location') or ''
     except urllib.error.HTTPError as exc:
         location = exc.headers.get('Location') or ''
@@ -288,7 +364,7 @@ def resolve(slug):
     if not entry:
         raise HsjError('unknown channel')
     now = time.time()
-    if cached and now - cached[1] < PLAY_TTL:
+    if cached and now - cached[1] < _play_ttl():
         return cached[0]
     _, _, channel_url = entry
     for attempt in range(RESOLVE_ATTEMPTS):
@@ -314,6 +390,115 @@ def resolve(slug):
     raise HsjError('上游无信号（占位视频），已从订阅隐藏 %d 分钟' % int(ttl // 60))
 
 
+def group_of(slug):
+    if not _slug_index:
+        catalog()
+    with _lock:
+        entry = _slug_index.get(slug)
+    return entry[1] if entry else ''
+
+
+def should_relay(slug):
+    """该频道是否走网关中转：海外分组默认中转，国内分组直连 302。"""
+    mode = _relay_mode()
+    if mode == 'off':
+        return False
+    if mode == 'all':
+        return True
+    return is_overseas_group(group_of(slug))
+
+
+def _relay_register(url, use_proxy):
+    token = hashlib.md5(url.encode('utf-8')).hexdigest()[:16]
+    now = time.time()
+    with _relay_lock:
+        if len(_relay_urls) >= RELAY_MAX_URLS:
+            for key, value in list(_relay_urls.items()):
+                if value[1] <= now:
+                    _relay_urls.pop(key, None)
+            if len(_relay_urls) >= RELAY_MAX_URLS:
+                _relay_urls.clear()
+        _relay_urls[token] = (url, now + RELAY_TTL, bool(use_proxy))
+    return token
+
+
+_URI_ATTR_RE = re.compile(r'URI="([^"]+)"')
+
+
+def _rewrite_media_url(raw, base_url, proto, host, use_proxy):
+    target = urllib.parse.urljoin(base_url, raw.strip())
+    if not target.startswith(('http://', 'https://')):
+        return raw
+    token = _relay_register(target, use_proxy)
+    return '%s://%s/hsj_s/%s.ts' % (proto, host, token)
+
+
+def _rewrite_playlist(text, base_url, proto, host, use_proxy):
+    out = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith('#'):
+            if 'URI="' in s:
+                s = _URI_ATTR_RE.sub(
+                    lambda m: 'URI="%s"' % _rewrite_media_url(m.group(1), base_url, proto, host, use_proxy),
+                    s,
+                )
+            out.append(s)
+        else:
+            out.append(_rewrite_media_url(s, base_url, proto, host, use_proxy))
+    return '\n'.join(out) + '\n'
+
+
+def relay_playlist(slug, proto, host):
+    """拉取上游 m3u8 并把分片地址重写为网关中转地址。失败抛 HsjError。"""
+    group = group_of(slug)
+    use_proxy = is_overseas_group(group) and bool(_proxy_url())
+    key = (slug, proto, host)
+    now = time.time()
+    with _lock:
+        cached = _relay_pl_cache.get(key)
+    if cached and now - cached[1] < 1.0:
+        return cached[0]
+    location = resolve(slug)
+    opener = _opener_for(use_proxy)
+    req = urllib.request.Request(location, headers={'User-Agent': UA})
+    try:
+        with opener.open(req, timeout=TIMEOUT) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+    except Exception as exc:
+        raise HsjError('relay playlist failed: %s' % type(exc).__name__) from None
+    text = raw.decode('utf-8', 'replace')
+    if '#EXTM3U' not in text:
+        raise HsjError('relay playlist invalid')
+    rewritten = _rewrite_playlist(text, location, proto, host, use_proxy)
+    with _lock:
+        if len(_relay_pl_cache) > 512:
+            _relay_pl_cache.clear()
+        _relay_pl_cache[key] = (rewritten, now)
+    return rewritten
+
+
+def relay_segment(token):
+    """按中转令牌取回分片；令牌只来自已解析的上游播放列表。"""
+    now = time.time()
+    with _relay_lock:
+        entry = _relay_urls.get(token)
+        if entry and entry[1] <= now:
+            _relay_urls.pop(token, None)
+            entry = None
+    if not entry:
+        return None
+    url, _expires, use_proxy = entry
+    req = urllib.request.Request(url, headers={'User-Agent': UA})
+    try:
+        with _opener_for(use_proxy).open(req, timeout=15.0) as resp:
+            return resp.read(20 * 1024 * 1024)
+    except Exception:
+        return None
+
+
 def status():
     url, _ = _config()
     now = time.time()
@@ -321,14 +506,22 @@ def status():
         dead_now = sum(1 for v in _dead.values() if v > now)
         groups = len(_catalog)
         channels = sum(len(g['channels']) for g in _catalog)
+        overseas_channels = sum(
+            len(g['channels']) for g in _catalog if is_overseas_group(g['name'])
+        )
+        relay_urls = len(_relay_urls)
         return {
             'provider': 'huashijie',
             'enabled': bool(url),
             'groups': groups,
             'channels': channels,
+            'overseas_channels': overseas_channels,
             'dead_hidden': dead_now,
             'filtered_groups': _filtered_stats.get('groups', 0),
             'filtered_channels': _filtered_stats.get('channels', 0),
             'cached_play_urls': len(_play_cache),
+            'relay_mode': _relay_mode(),
+            'relay_proxy': bool(_proxy_url()),
+            'relay_urls': relay_urls,
             'last_error': _last_error,
         }

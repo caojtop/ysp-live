@@ -4,6 +4,7 @@ import atexit
 import base64 
 import binascii 
 import collections 
+import concurrent .futures 
 import contextlib 
 import dataclasses 
 import datetime 
@@ -13,6 +14,9 @@ import hmac as _hmac
 import http .client 
 import http .cookiejar 
 from http .server import BaseHTTPRequestHandler ,ThreadingHTTPServer 
+import io 
+import ipaddress
+import itertools
 import json 
 import math 
 import os 
@@ -33,19 +37,21 @@ import urllib .parse
 import urllib .request 
 import uuid 
 from collections import deque 
-urllib .request .install_opener (urllib .request .build_opener (urllib .request .ProxyHandler ({}))) 
-try :
-    from providers import huashijie as _hsj 
-except Exception :
-    _hsj =None 
-__version__ = '20261127'
-AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
-AUTHOR_CHANNEL ='https://t.me/tmxktg'
-AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
-社区：大亨分享 (https://tmxk.pp.ua)
+_ORIG_URLOPEN =urllib .request .urlopen 
+loopback_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_live_request_seq = itertools.count(1)
+__version__ = '20261203-TMXK'
+try:
+    from providers import huashijie as _hsj
+except Exception:
+    _hsj = None
+AUTHOR_COMMUNITY = 'https://tmxk.pp.ua'
+AUTHOR_CHANNEL = 'https://t.me/tmxktg'
+AUTHOR_NOTICE = f'''📢 TMXK 首发与更新
+社区：大亨分享 ({AUTHOR_COMMUNITY})
 频道：TMXKの分享 ({AUTHOR_CHANNEL})
 项目：https://github.com/tmxk2020/ysp-live
-⚠️ 请以本 GitHub 仓库发布版本为准。'''
+⚠️ 其他任何分发渠道均非作者本人！'''
 AK ='9f5c54c4ed0e50109b800f7e28fec205'
 RSA_PUBLIC_KEY_B64 ='MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAkKeLy4ywWLSnBkwRyqYgF3HMIj05V5uuh5HjyEsZOWnu1NHu3jPQv3sr32wwQNYv5qapsNXmNgLUDHtgHZxqPQAYXltjSRc0qhcD286t62wOIHId8zXS3s1Jy4rgU4qjQWzI9rp/1sE0pMsmwTaJa4zuJ5iz8VwF8Av5oJ1k+HxY+/HLnjNlW1hmWLpuDYmkZYuAoTHa1VGeHQh9FEKI8ZcL3GTQphShUoC+Kg3P1hGUVTtCYapmzPS5lkAdwebuzwvTCfGiTErYZCnPBUSeV7BVlgjtLYIi29KvF0a8FHsJMfe/UdHcyW/RihsIYOtDQcRRpFGXyPXbVrzFJse24QIDAQAB'
 CLOUD_GET_URL ='https://ytpcloudws.cctv.cn/cloudps/wssapi/device/v2/get'
@@ -506,7 +512,7 @@ def load_device_state (path :str ):
         state .cast_model =state .profile .model 
     return (state ,True )
 def save_device_state (path :str ,state :DeviceState )->None :
-    tmp_path =path +f'.tmp.{os .getpid ()}'
+    tmp_path =path +f'.tmp.{os .getpid ()}.{threading .get_ident ()}.{secrets .token_hex (4 )}'
     try :
         parent =os .path .dirname (os .path .abspath (path ))
         if parent :
@@ -764,7 +770,7 @@ class HttpClient :
             self ._ctx =ssl .create_default_context ()
         jar =http .cookiejar .CookieJar ()
         https_handler =urllib .request .HTTPSHandler (context =self ._ctx )
-        self ._opener =urllib .request .build_opener (urllib .request .ProxyHandler ({}),urllib .request .HTTPCookieProcessor (jar ),https_handler )
+        self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), https_handler)
         self ._jar =jar 
     def _send (self ,method :str ,url :str ,headers :dict ,data :bytes |None )->HttpResponse :
         req =urllib .request .Request (url ,data =data ,method =method )
@@ -844,6 +850,8 @@ class ResolverState :
         self .zap_times :dict [str ,float ]={}
         self .zap_pending_channels :set [str ]=set ()
         self .zap_generations :dict [str ,int ]={}
+        self .allowed_ts_hosts :set [str ]=set ()
+        self .verified_final_urls :set [str ]=set ()
         self .last_device_wipe_at =0.0 
         self .device_wipe_day =''
         self .device_wipe_count =0 
@@ -1047,25 +1055,60 @@ class Resolver :
                 return True 
             return False 
     def _zap_resolve_worker (self ,channel :str ,gen :int ,delay :float ):
+        global _device_transport_fails ,_device_transport_cooldown_until 
         time .sleep (delay )
+        if _active_catchup_count >0 or (_latest_live_slug and _latest_live_slug !=channel )or time .monotonic ()<_device_transport_cooldown_until or self .is_channel_in_cooldown (channel ):
+            with self .state_lock :
+                self .state .zap_pending_channels .discard (channel )
+                if self .state .zap_pending ==channel :
+                    self .state .zap_pending =''
+            return 
         now =now_f64 ()
         with self .state_lock :
             if gen !=self .state .zap_generations .get (channel ,0 ):
                 self .state .zap_pending_channels .discard (channel )
                 return 
             last_acc =self .state .channel_last_access .get (channel ,0.0 )
-            if (now -last_acc >max (delay +2.0 ,12.0 ))or (self .state .zap_channel !=channel and now -last_acc >5.0 ):
+            if (now -last_acc >max (delay +2.0 ,12.0 ))or (self .state .zap_channel !=channel and now -last_acc >3.5 ):
                 self .state .zap_pending_channels .discard (channel )
                 self .state .zap_times .pop (channel ,None )
                 if self .state .zap_pending ==channel :
                     self .state .zap_pending =''
                 return 
+        if not self .control_lock .acquire (blocking =False ):
+            with self .state_lock :
+                self .state .zap_pending_channels .discard (channel )
+                if self .state .zap_pending ==channel :
+                    self .state .zap_pending =''
+            return 
+        prev_fail =self .get_channel_failure_info (channel )
         try :
-            self .ensure_channel (channel ,force =True )
+            if _active_catchup_count >0 or (_latest_live_slug and _latest_live_slug !=channel )or time .monotonic ()<_device_transport_cooldown_until or self .is_channel_in_cooldown (channel ):
+                return 
+            entry =self .ensure_channel (channel ,force =False )
+            if server_port >0 :
+                self .fetch_playlist (entry ,f'http://127.0.0.1:{server_port }')
+            _device_transport_fails =0 
+            _device_transport_cooldown_until =0.0 
             log (f'[{channel }] 高码率后台预取完成, 继续停留将自动升级',min_interval =10.0 )
         except Exception as e :
+            err_low =str (e ).lower ()
+            if any ((tok in err_low for tok in ('connection refused','timed out','network is unreachable','name or service not known','upstream segment','upstream m3u8'))):
+                _device_transport_fails +=1 
+                if _device_transport_fails >=2 :
+                    _device_transport_cooldown_until =time .monotonic ()+120.0 
+            else :
+                _device_transport_fails =0 
+            with self .state_lock :
+                self .state .cache .pop (channel ,None )
+                self .state .playlist_cache .pop (channel ,None )
+                cur_fail =self .state .channel_failures .get (channel )
+                if cur_fail is None or cur_fail ==prev_fail :
+                    fail_cnt =(cur_fail [2 ]+1 )if cur_fail else 1 
+                    self .state .channel_failures [channel ]=(now_f64 (),str (e ),fail_cnt )
             log (f'[{channel }] 高码率后台预取失败: {e }, 继续 1080p',min_interval =10.0 )
         finally :
+            self .control_lock .release ()
             with self .state_lock :
                 self .state .zap_pending_channels .discard (channel )
                 if self .state .zap_pending ==channel :
@@ -1104,32 +1147,24 @@ class Resolver :
                 rem =self .app_session_ttl_remaining (sess )
                 if rem is None or rem >300.0 :
                     return sess 
-        self .control_lock .acquire ()
-        try :
+        with self .control_lock :
             with self .state_lock :
                 sess =self .state .sessions .get (slot )
                 if sess is not None and self .app_session_fresh (sess ):
                     rem =self .app_session_ttl_remaining (sess )
                     if rem is None or rem >300.0 :
                         return sess 
-            with self .state_lock :
                 self .state .session_generation +=1 
                 gen =self .state .session_generation 
             target_json =self .slot_device_json_path (slot )
-        finally :
-            self .control_lock .release ()
-        sess =self .bootstrap_session (gen ,save_to_disk =True ,fast =True ,device_json =target_json )
-        self .control_lock .acquire ()
-        try :
+            sess =self .bootstrap_session (gen ,save_to_disk =True ,fast =True ,device_json =target_json )
             with self .state_lock :
                 cur =self .state .sessions .get (slot )
                 if cur is None or not self .app_session_fresh (cur )or cur .generation <gen :
                     self .state .sessions [slot ]=sess 
                 else :
                     sess =cur 
-        finally :
-            self .control_lock .release ()
-        return sess 
+            return sess 
     def record_recoverable_error (self ,reason :str )->bool :
         if not is_identity_recoverable_error (reason ):
             return False 
@@ -1234,6 +1269,8 @@ class Resolver :
                     prev =self .state .channel_failures .get (channel )
                     fail_cnt =(prev [2 ]+1 )if prev else 1 
                     self .state .channel_failures [channel ]=(last_error_at ,last_error ,fail_cnt )
+                    if is_session_invalidating_error (err_text ):
+                        self .state .app_session =None 
                     entry =self .state .cache .get (channel )
                     if entry is not None and entry .final_url and entry .stale_usable (last_error_at ,float (self .args .stale_while_refresh_ttl )):
                         entry .last_refresh_error =last_error 
@@ -1318,7 +1355,9 @@ class Resolver :
             if limit >0 and channel not in app_session .linked_channels and len (app_session .linked_channels )>=limit :
                 self .evict_idle_links (app_session ,LINK_IDLE_TIMEOUT )
                 if len (app_session .linked_channels )>=limit :
-                    raise YsptpError (f'device link quota reached ({limit }), fallback to 1080p')
+                    with self .state_lock :
+                        oldest_ch =min (app_session .linked_channels ,key =lambda c :self .state .channel_last_access .get (c ,0.0 ))
+                    app_session .linked_channels .discard (oldest_ch )
             live_id =channel_by_name (channel )
             if live_id is None :
                 raise YsptpError (f'unknown channel {channel }')
@@ -1516,6 +1555,8 @@ class Resolver :
             if not 200 <=status <300 :
                 raise YsptpError (f'heartbeat HTTP {status }')
             code =parse_result_code (value )
+            if code is not None and code !=0 :
+                raise YsptpError (f'heartbeat rejected code={code }')
             return ''if code is None else str (code )
     def index_flow (self ,client :HttpClient ,identity :Identity ,app_channel :str )->None :
         body ={'channel':app_channel ,'source':'application'}
@@ -1567,6 +1608,7 @@ class Resolver :
         if not isinstance (videos ,list ):
             raise YsptpError ('live/v1/01 missing videos')
         selected =None 
+        fallback_10p =None 
         fallback =None 
         for item in videos :
             if not isinstance (item ,dict ):
@@ -1576,10 +1618,13 @@ class Resolver :
                 continue 
             if fallback is None :
                 fallback =item 
-            if item .get ('rate')=='36p':
+            r =item .get ('rate')
+            if r =='36p':
                 selected =item 
                 break 
-        video =selected if selected is not None else fallback 
+            if r =='10p'and fallback_10p is None :
+                fallback_10p =item 
+        video =selected if selected is not None else (fallback_10p if fallback_10p is not None else fallback )
         if video is None :
             raise YsptpError ('live/v1/01 no usable URL')
         raw_url =video .get ('url','')
@@ -1670,6 +1715,8 @@ class Resolver :
                             s_curr .last_heartbeat_error =err_text 
                         self .state .last_error =f'heartbeat failed on slot {slot }: {err_text }'
                         self .state .last_error_at =now_f64 ()
+                        if is_session_invalidating_error (err_text )or 'heartbeat rejected'in err_text :
+                            self .state .sessions .pop (slot ,None )
                 except Exception :
                     pass 
             set_resolver_ready (True )
@@ -1700,6 +1747,7 @@ class Resolver :
         ts_path =parsed .path 
         same_host_headers =None 
         with self .state_lock :
+            is_redirected_edge =host .lower ()in self .state .allowed_ts_hosts 
             for entry in self .state .cache .values ():
                 if entry_missing_signed_playback_headers (entry ):
                     continue 
@@ -1715,8 +1763,22 @@ class Resolver :
             return same_host_headers 
         if live_playback_host_needs_signed_headers (host ):
             raise YsptpError (f'missing cached signed playback headers for {host }')
+        if is_redirected_edge :
+            return {'User-Agent':'cctv_app_tv'}
         uid =current_cctv_android_id (self )
         return default_cctv_playback_headers (uid )
+    def invalidate_ts_url (self ,real_url :str )->None :
+        host =(urllib .parse .urlsplit (real_url ).hostname or '').lower ()
+        if not host :
+            return 
+        now =now_f64 ()
+        with self .state_lock :
+            for ch_name ,entry in list (self .state .cache .items ()):
+                entry_host =(entry .final_host or url_host (entry .final_url )).lower ()
+                if entry_host ==host or host in self .state .allowed_ts_hosts :
+                    self .state .playlist_cache .pop (ch_name ,None )
+                    if entry_host ==host and (now -entry .refreshed_at >=5.0 ):
+                        self .state .cache .pop (ch_name ,None )
     def fetch_playlist (self ,entry :ChannelEntry ,proxy_origin :str ,proxy_prefix =None ):
         now =now_f64 ()
         with self .state_lock :
@@ -1738,23 +1800,48 @@ class Resolver :
                     return (cached .body ,cached .content_type ,probe )
                 miss_probe =probe 
             playback_headers =cctv_playback_headers_for_entry (entry )
-            try :
-                status ,content_type ,text =fetch_playlist_http1 (entry .final_url ,playback_headers )
-            except YsptpError as err :
+            with self .state_lock :
+                need_seg_verify =entry .final_url not in self .state .verified_final_urls 
+            probe_box =[None ,None ]
+            def _probe_work ():
+                try :
+                    st ,ct ,tx =fetch_playlist_http1 (entry .final_url ,playback_headers )
+                    if not 200 <=st <300 :
+                        probe_box [1 ]=YsptpError (f'upstream m3u8 HTTP {st }: {tx [:300 ]}')
+                        return 
+                    t_urls =[ln .strip ()for ln in _rs_lines (tx )if is_ts_url (ln .strip ())]
+                    if t_urls and need_seg_verify :
+                        _verify_device_ts_segment (t_urls [0 ],playback_headers ,urllib .parse .urlsplit (entry .final_url )[:2 ],cache_full =(len (t_urls )==1 ))
+                    probe_box [0 ]=(st ,ct ,tx ,t_urls )
+                except Exception as ex :
+                    probe_box [1 ]=ex if isinstance (ex ,YsptpError )else YsptpError (str (ex ))
+            pt =threading .Thread (target =_probe_work ,daemon =True )
+            pt .start ()
+            pt .join (timeout =5.0 )
+            if pt .is_alive ():
+                probe_box [1 ]=YsptpError ('operation timed out: upstream media probe deadline exceeded')
+            if probe_box [1 ]is not None :
+                err =probe_box [1 ]
                 self .record_recoverable_error (str (err ))
-                with self .state_lock :
-                    cached =self .state .playlist_cache .get (entry .channel )
-                if cached and (now_f64 ()-cached .cached_at <20.0 ):
-                    return (cached .body ,cached .content_type ,miss_probe )
-                raise 
-            if not 200 <=status <300 :
-                err =YsptpError (f'upstream m3u8 HTTP {status }: {text [:300 ]}')
-                self .record_recoverable_error (str (err ))
-                with self .state_lock :
-                    cached =self .state .playlist_cache .get (entry .channel )
-                if cached and (now_f64 ()-cached .cached_at <20.0 ):
-                    return (cached .body ,cached .content_type ,miss_probe )
+                if 'upstream segment'not in str (err ):
+                    with self .state_lock :
+                        cached =self .state .playlist_cache .get (entry .channel )
+                    if cached and (now_f64 ()-cached .cached_at <20.0 ):
+                        return (cached .body ,cached .content_type ,miss_probe )
                 raise err 
+            status ,content_type ,text ,ts_urls =probe_box [0 ]
+            if ts_urls :
+                with self .state_lock :
+                    for tu in ts_urls :
+                        th =(urllib .parse .urlsplit (tu ).hostname or '').lower ()
+                        if th and not _is_loopback_or_private_host (th ):
+                            if len (self .state .allowed_ts_hosts )>=64 and th not in self .state .allowed_ts_hosts :
+                                self .state .allowed_ts_hosts .clear ()
+                            self .state .allowed_ts_hosts .add (th )
+                    if need_seg_verify :
+                        if len (self .state .verified_final_urls )>=128 :
+                            self .state .verified_final_urls .clear ()
+                        self .state .verified_final_urls .add (entry .final_url )
             self .clear_recoverable_error_count ()
             body =self .proxy_playlist_ts_urls (text ,proxy_origin ,proxy_prefix )
             if float (self .args .playlist_cache_ttl )>0.0 :
@@ -1763,10 +1850,10 @@ class Resolver :
                 with self .state_lock :
                     self .state .playlist_cache [entry .channel ]=cached 
             return (body ,content_type ,miss_probe )
-    def fetch_channel_playlist (self ,channel :str ,host_header :str ,proto :str ='http')->str :
+    def fetch_channel_playlist (self ,channel :str ,host_header :str ,proto :str ='http',bypass_debounce :bool =False )->str :
         with self .state_lock :
             self .state .channel_last_access [channel ]=now_f64 ()
-        if self .zap_debounced (channel ):
+        if not bypass_debounce and self .zap_debounced (channel ):
             log (f'[{channel }] 换台防抖: 先出 1080p, 停留后自动升码率',min_interval =10.0 )
             return None 
         host =host_header .strip ()if host_header else f'localhost:{server_port }'
@@ -1780,8 +1867,8 @@ class Resolver :
                 return body 
             except YsptpError as e :
                 err_str =str (e )
-                is_expiry ='HTTP 403'in err_str or 'HTTP 404'in err_str or 'HTTP 401'in err_str or 'upstream m3u8'in err_str 
-                if is_expiry and attempt ==0 :
+                is_expiry ='HTTP 403'in err_str or 'HTTP 404'in err_str or 'HTTP 401'in err_str or 'upstream m3u8'in err_str or 'upstream segment'in err_str 
+                if is_expiry and attempt ==0 and (now_f64 ()-entry .refreshed_at >=5.0 ):
                     log (f'[{channel }] 高码率播放地址已过期，正在极速重取新地址…',min_interval =4.0 )
                     with self .state_lock :
                         self .state .cache .pop (channel ,None )
@@ -1828,7 +1915,7 @@ class Resolver :
             parent =os .path .dirname (os .path .abspath (self .args .meta_json ))
             if parent :
                 os .makedirs (parent ,exist_ok =True )
-            tmp_path =self .args .meta_json +f'.tmp.{os .getpid ()}'
+            tmp_path =self .args .meta_json +f'.tmp.{os .getpid ()}.{threading .get_ident ()}.{secrets .token_hex (4 )}'
             with open (tmp_path ,'w',encoding ='utf-8')as f :
                 f .write (json .dumps (payload ,indent =2 ,ensure_ascii =False ,sort_keys =True )+'\n')
                 f .flush ()
@@ -1877,10 +1964,101 @@ def highest_muxed_variant(playlist):
     return max(variants, key=lambda item: item[0])[1] if variants else None
 
 
+class MediaRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+media_opener = urllib.request.build_opener(MediaRedirectHandler())
+loopback_media_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), MediaRedirectHandler())
+
+
+def open_media(url, headers, *, method="GET", timeout=20):
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise YsptpError("invalid media URL")
+    req = urllib.request.Request(url, headers=headers, method=method)
+    try:
+        opener = loopback_media_opener if parts.hostname in ('127.0.0.1', 'localhost', '::1') else media_opener
+        return opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as response:
+        return response
+
+
+def _is_loopback_or_private_host (host :str )->bool :
+    h =(host or '').strip ().lower ()
+    if not h or h in ('localhost','127.0.0.1','::1')or h .endswith ('.localhost'):
+        return True 
+    try :
+        ip =ipaddress .ip_address (h )
+        return bool (ip .is_private or ip .is_loopback or ip .is_link_local or ip .is_multicast or ip .is_reserved or ip .is_unspecified )
+    except ValueError :
+        return False 
+def _is_public_global_ip (host :str )->bool :
+    h =(host or '').strip ().lower ()
+    try :
+        ip =ipaddress .ip_address (h )
+        return bool (ip .is_global and not (ip .is_private or ip .is_loopback or ip .is_link_local or ip .is_multicast or ip .is_reserved or ip .is_unspecified ))
+    except ValueError :
+        return False 
+def _is_safe_public_redirect_target (target :str )->bool :
+    try :
+        parsed =urllib .parse .urlsplit (target )
+    except ValueError :
+        return False 
+    if parsed .scheme not in ('http','https'):
+        return False 
+    host =(parsed .hostname or '').strip ().lower ()
+    if not host or _is_loopback_or_private_host (host ):
+        return False 
+    if _is_public_global_ip (host ):
+        return True 
+    try :
+        infos =socket .getaddrinfo (host ,None ,type =socket .SOCK_STREAM )
+    except OSError :
+        return False 
+    return bool (infos )and all ((_is_public_global_ip (info [4 ][0 ])for info in infos if info and len (info )>=5 and info [4 ]))
+def _verify_device_ts_segment (seg_url :str ,playback_headers :dict ,orig_origin :tuple ,cache_full :bool =False )->None :
+    extra =None if cache_full else {'Range':'bytes=0-4095'}
+    base_headers =_playback_request_headers (playback_headers ,extra )
+    orig_host =(urllib .parse .urlsplit (f'{orig_origin [0 ]}://{orig_origin [1 ]}').hostname or '').lower ()if len (orig_origin )==2 and orig_origin [0 ]else ''
+    orig_local =_is_loopback_or_private_host (orig_host )if orig_host else False 
+    current_url =seg_url 
+    for _ in range (4 ):
+        cur_parts =urllib .parse .urlsplit (current_url )
+        cur_host =(cur_parts .hostname or '').lower ()
+        if not orig_local and _is_loopback_or_private_host (cur_host ):
+            raise YsptpError (f'connection refused: upstream segment redirected to {cur_host }')
+        if cur_parts [:2 ]==orig_origin or live_playback_host_needs_signed_headers (cur_host ):
+            req_headers =base_headers 
+        else :
+            req_headers ={k :v for k ,v in base_headers .items ()if k in ('Accept','Accept-Encoding','Connection','User-Agent','Range')}
+        try :
+            with open_media (current_url ,req_headers ,method ='GET',timeout =(5.0 if cache_full else 2.5 ))as resp :
+                st =resp .status 
+                loc =resp .headers .get ('Location')if st in (301 ,302 ,303 ,307 ,308 )else None 
+                if loc :
+                    current_url =urllib .parse .urljoin (current_url ,loc )
+                    continue 
+                ctype =resp .headers .get ('Content-Type','video/mp2t')
+                data =resp .read (35 *1024 *1024 +1 )if cache_full else resp .read (4096 )
+        except (OSError ,http .client .HTTPException )as exc :
+            raise YsptpError (_normalize_network_error (exc ))from exc 
+        if not 200 <=st <300 :
+            raise YsptpError (f'upstream segment HTTP {st }')
+        if not data or (current_url .lower ().split ('?',1 )[0 ].endswith ('.ts')and data [0 ]!=0x47 ):
+            raise YsptpError ('upstream segment invalid payload')
+        if cache_full and st ==200 and len (data )<=35 *1024 *1024 :
+            global_ts_cache .set (seg_url ,data ,{'Content-Type':ctype ,'Content-Length':str (len (data ))})
+        return 
+    raise YsptpError ('upstream segment too many redirects')
 def fetch_playlist_http1 (final_url :str ,playback_headers :dict ):
     current_url =final_url 
     variant_request = False
     original_origin = urllib.parse.urlsplit(final_url)[:2]
+    allowed_origins = {original_origin}
+    orig_host = (urllib.parse.urlsplit(final_url).hostname or '').lower()
+    orig_local = _is_loopback_or_private_host(orig_host) if orig_host else False
     for _ in range (4 ):
         try :
             parts =urllib .parse .urlsplit (current_url )
@@ -1888,42 +2066,28 @@ def fetch_playlist_http1 (final_url :str ,playback_headers :dict ):
             raise YsptpError (f'invalid final URL: {e }')
         if parts .scheme not in ('http','https'):
             raise YsptpError (f'manual playlist fetch currently expects http or https URL, got {parts .scheme }')
-        if variant_request and parts[:2] != original_origin and not _is_safe_engine_proxy_url(current_url):
+        cur_host = (parts.hostname or '').lower()
+        if not orig_local and _is_loopback_or_private_host(cur_host):
+            raise YsptpError(f'connection refused: upstream m3u8 redirected to {cur_host}')
+        if variant_request and parts[:2] not in allowed_origins and not _is_safe_engine_proxy_url(current_url):
             raise YsptpError('unexpected variant playlist host')
-        host =parts .hostname 
-        if not host :
-            raise YsptpError ('final URL missing host')
-        is_https =(parts .scheme =='https')
-        port =parts .port or (443 if is_https else 80 )
-        host_header =f'{host }:{parts .port }'if parts .port else host 
-        target =parts .path or '/'
-        if parts .query :
-            target +='?'+parts .query 
-        headers =_playback_request_headers (playback_headers )
-        if variant_request and parts[:2] != original_origin:
+        headers = _playback_request_headers(playback_headers)
+        if parts[:2] != original_origin:
             headers = {k: v for k, v in headers.items() if k in ('Accept', 'Accept-Encoding', 'Connection', 'User-Agent')}
-        headers ['Host']=host_header 
-        if is_https :
-            conn =http .client .HTTPSConnection (host ,port ,timeout =20 ,context =ssl .create_default_context ())
-        else :
-            conn =http .client .HTTPConnection (host ,port ,timeout =20 )
-        try :
-            try :
-                conn .request ('GET',target ,headers =headers )
-                resp =conn .getresponse ()
-            except Exception as e :
-                raise YsptpError (_normalize_network_error (e ))
-            status =resp .status 
-            loc =resp .getheader ('Location')
-            content_type =resp .getheader ('Content-Type')or 'application/vnd.apple.mpegurl'
-            try :
-                body =resp .read ()
-            except Exception as e :
-                raise YsptpError (_normalize_network_error (e ))
-        finally :
-            conn .close ()
+        try:
+            with open_media(current_url, headers, timeout=3.0) as response:
+                status = response.status
+                loc = response.headers.get('Location')
+                content_type = response.headers.get('Content-Type', 'application/vnd.apple.mpegurl')
+                body = response.read()
+        except (OSError, http.client.HTTPException) as exc:
+            raise YsptpError(_normalize_network_error(exc)) from exc
         if status in (301 ,302 ,303 ,307 ,308 )and loc :
             current_url =urllib .parse .urljoin (current_url ,loc )
+            next_parts =urllib .parse .urlsplit (current_url )
+            next_host =(next_parts .hostname or '').lower ()
+            if orig_local or not _is_loopback_or_private_host (next_host ):
+                allowed_origins .add (next_parts [:2 ])
             continue 
         text = body.decode('utf-8', errors='replace')
         if 200 <= status < 300:
@@ -1931,6 +2095,7 @@ def fetch_playlist_http1 (final_url :str ,playback_headers :dict ):
                 variant = highest_muxed_variant(text)
                 child = urllib.parse.urljoin(current_url, variant) if variant else ''
                 if child and (urllib.parse.urlsplit(child)[:2] == parts[:2] or _is_safe_engine_proxy_url(child)):
+                    allowed_origins.add(parts[:2])
                     current_url = child
                     variant_request = True
                     continue
@@ -2000,232 +2165,6 @@ def resolve_paths (args :argparse .Namespace )->None :
         args .meta_json =os .path .join (d ,'proxy-cache-state-rs.json')
     if not args .device_json .strip ():
         args .device_json =os .path .join (d ,'device-state-rs.json')
-class W :
-    def __init__ (self ):
-        self .b =bytearray ()
-    def head (self ,typ ,tag ):
-        if tag <15 :
-            self .b .append ((tag &15 )<<4 |typ &15 )
-        else :
-            self .b .append (240 |typ &15 )
-            self .b .append (tag )
-    def byte (self ,v ,tag ):
-        v =int (v )
-        if v ==0 :
-            self .head (12 ,tag )
-        else :
-            self .head (0 ,tag )
-            self .b +=struct .pack ('>b',v )
-    def short (self ,v ,tag ):
-        v =int (v )
-        if -128 <=v <=127 :
-            self .byte (v ,tag )
-        else :
-            self .head (1 ,tag )
-            self .b +=struct .pack ('>h',v )
-    def int (self ,v ,tag ):
-        v =int (v )
-        if -32768 <=v <=32767 :
-            self .short (v ,tag )
-        else :
-            self .head (2 ,tag )
-            self .b +=struct .pack ('>i',v )
-    def long (self ,v ,tag ):
-        v =int (v )
-        if -2147483648 <=v <=2147483647 :
-            self .int (v ,tag )
-        else :
-            self .head (3 ,tag )
-            self .b +=struct .pack ('>q',v )
-    def float (self ,v ,tag ):
-        self .head (4 ,tag )
-        self .b +=struct .pack ('>f',float (v ))
-    def double (self ,v ,tag ):
-        self .head (5 ,tag )
-        self .b +=struct .pack ('>d',float (v ))
-    def string (self ,s ,tag ):
-        if s is None :
-            return 
-        data =str (s ).encode ('utf-8')
-        if len (data )>255 :
-            self .head (7 ,tag )
-            self .b +=struct .pack ('>i',len (data ))
-            self .b +=data 
-        else :
-            self .head (6 ,tag )
-            self .b .append (len (data ))
-            self .b +=data 
-    def bytes (self ,data ,tag ):
-        data =bytes (data )
-        self .head (13 ,tag )
-        self .head (0 ,0 )
-        self .int (len (data ),0 )
-        self .b +=data 
-    def struct (self ,fn ,tag ):
-        self .head (10 ,tag )
-        fn (self )
-        self .head (11 ,0 )
-    def list (self ,items ,tag ,wf ):
-        self .head (9 ,tag )
-        self .int (len (items ),0 )
-        if wf is not None :
-            for item in items :
-                wf (self ,item )
-    def out (self ):
-        return bytes (self .b )
-class R :
-    def __init__ (self ,data ):
-        self .d =memoryview (data )
-        self .p =0 
-    def rem (self ):
-        return len (self .d )-self .p 
-    def get (self ,n ):
-        if self .p +n >len (self .d ):
-            raise EOFError 
-        b =self .d [self .p :self .p +n ].tobytes ()
-        self .p +=n 
-        return b 
-    def u8 (self ):
-        return self .get (1 )[0 ]
-    def head (self ):
-        b =self .u8 ()
-        typ =b &15 
-        tag =(b &240 )>>4 
-        if tag ==15 :
-            tag =self .u8 ()
-        return (typ ,tag )
-    def value (self ,typ ):
-        if typ ==0 :
-            return struct .unpack ('>b',self .get (1 ))[0 ]
-        if typ ==1 :
-            return struct .unpack ('>h',self .get (2 ))[0 ]
-        if typ ==2 :
-            return struct .unpack ('>i',self .get (4 ))[0 ]
-        if typ ==3 :
-            return struct .unpack ('>q',self .get (8 ))[0 ]
-        if typ ==4 :
-            return struct .unpack ('>f',self .get (4 ))[0 ]
-        if typ ==5 :
-            return struct .unpack ('>d',self .get (8 ))[0 ]
-        if typ ==6 :
-            n =self .u8 ()
-            return self .get (n ).decode ('utf-8','replace')
-        if typ ==7 :
-            n =struct .unpack ('>i',self .get (4 ))[0 ]
-            return self .get (n ).decode ('utf-8','replace')
-        if typ ==8 :
-            n =self ._int ()
-            return {self ._fv ():self ._fv ()for _ in range (n )}
-        if typ ==9 :
-            n =self ._int ()
-            return [self ._fv ()for _ in range (n )]
-        if typ ==10 :
-            return self .struct ()
-        if typ ==11 :
-            return None 
-        if typ ==12 :
-            return 0 
-        if typ ==13 :
-            t ,_ =self .head ()
-            n =self ._int ()
-            return self .get (n )
-        raise ValueError ('type %d'%typ )
-    def _fv (self ):
-        t ,_ =self .head ()
-        return self .value (t )
-    def _int (self ):
-        t ,_ =self .head ()
-        return int (self .value (t ))
-    def struct (self ):
-        m ={}
-        while self .rem ()>0 :
-            t ,tag =self .head ()
-            if t ==11 :
-                break 
-            m [tag ]=self .value (t )
-        return m 
-VER_NAME ,VER_CODE =('3.5.8.23890','23890')
-QMF_CLIENT_VER =302070
-APP_ID ,QMF_APP_ID ,QMF_PLATFORM ,BIZ_ID =('1200013',10012 ,1 ,0 )
-CHAN_ID ='50001'
-JCE_COOLDOWN_SEC =10.25
-JCE_LIVE_PAST_SEC =120
-JCE_LIVE_FUTURE_SEC =900
-JCE_LIVE_SOFT_TTL_SEC =810
-JCE_LIVE_HARD_TTL_SEC =885
-JCE_CATCHUP_CACHE_TTL =60.0
-JCE_CATCHUP_CACHE_MAX =128
-_JCE_HEX32_RE =re .compile (r'^[0-9a-f]{32}$',re .IGNORECASE )
-_JCE_HEX36_RE =re .compile (r'^[0-9a-f]{36}$',re .IGNORECASE )
-_JCE_UUID4_RE =re .compile (r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',re .IGNORECASE )
-_JCE_PRIMARY_CDN_RE =re .compile (r'^(https?://)tlivecloud-playback-cdn(\.ysp\.cctv\.cn(?=[/?#]|$))',re .IGNORECASE )
-
-def default_jce_identity ()->dict :
-    return {
-        'schema_version':1 ,
-        'guid':random_hex_string (32 ).lower (),
-        'tag20':str (uuid .uuid4 ()).upper (),
-        'tag29':random_hex_string (36 ).lower (),
-    }
-
-def _is_valid_jce_identity (d )->bool :
-    return (
-        isinstance (d ,dict )
-        and isinstance (d .get ('guid'),str )and bool (_JCE_HEX32_RE .match (d ['guid']))
-        and isinstance (d .get ('tag20'),str )and bool (_JCE_UUID4_RE .match (d ['tag20']))
-        and isinstance (d .get ('tag29'),str )and bool (_JCE_HEX36_RE .match (d ['tag29']))
-    )
-
-_jce_identity_lock =threading .Lock ()
-_jce_identity :dict =default_jce_identity ()
-GUID =_jce_identity ['guid']
-
-def get_jce_identity ()->dict :
-    with _jce_identity_lock :
-        return dict (_jce_identity )
-
-def init_jce_identity (data_dir :str )->tuple [dict ,bool ]:
-    global _jce_identity ,GUID
-    state_path =os .path .join (data_dir ,'jce-state.json')if data_dir else ''
-    loaded =None
-    from_disk =False
-    if state_path :
-        try :
-            with open (state_path ,'r',encoding ='utf-8')as f :
-                raw =json .loads (f .read ())
-            if _is_valid_jce_identity (raw ):
-                loaded ={
-                    'schema_version':1 ,
-                    'guid':raw ['guid'].lower (),
-                    'tag20':raw ['tag20'].upper (),
-                    'tag29':raw ['tag29'].lower (),
-                }
-                from_disk =True
-        except (OSError ,ValueError ,TypeError ):
-            loaded =None
-    if loaded is None :
-        loaded =default_jce_identity ()
-        if state_path :
-            tmp_path =state_path +f'.tmp.{os .getpid ()}'
-            try :
-                parent =os .path .dirname (os .path .abspath (state_path ))
-                if parent :
-                    os .makedirs (parent ,exist_ok =True )
-                with open (tmp_path ,'w',encoding ='utf-8')as f :
-                    f .write (json .dumps (loaded ,indent =2 ,ensure_ascii =False ,sort_keys =True )+'\n')
-                    f .flush ()
-                    os .fsync (f .fileno ())
-                os .replace (tmp_path ,state_path )
-            except OSError :
-                try :
-                    if os .path .exists (tmp_path ):
-                        os .remove (tmp_path )
-                except OSError :
-                    pass
-    with _jce_identity_lock :
-        _jce_identity =loaded
-        GUID =loaded ['guid']
-    return dict (loaded ),from_disk
 
 def _is_socket_closed (sock )->bool :
     if sock is None :
@@ -2245,260 +2184,6 @@ def _is_socket_closed (sock )->bool :
     except (ConnectionError ,OSError ,ValueError ):
         return True
 
-class JceClientDisconnected (RuntimeError ):
-    pass
-
-class _JceWaiter :
-    __slots__ =('seq','is_foreground','cancel_check','granted','cancelled')
-    def __init__ (self ,seq :int ,is_foreground :bool ,cancel_check ):
-        self .seq =seq
-        self .is_foreground =is_foreground
-        self .cancel_check =cancel_check
-        self .granted =False
-        self .cancelled =False
-
-class JceSignGate :
-    def __init__ (self ,cooldown_sec :float =JCE_COOLDOWN_SEC ,min_pacing_sec :float =0.75 ):
-        self .cooldown_sec =cooldown_sec
-        self .min_pacing_sec =min_pacing_sec
-        self .cond =threading .Condition ()
-        self .in_flight =False
-        self .last_request_at =0.0
-        self .last_success_at =0.0
-        self .seq_counter =0
-        self .waiters :list [_JceWaiter ]=[]
-
-    def cooldown_remaining (self ,now :float |None =None )->float :
-        t =time .monotonic ()if now is None else now
-        if self .last_success_at <=0.0 :
-            return 0.0
-        return max (0.0 ,self .cooldown_sec -(t -self .last_success_at ))
-
-    def _ready_delay (self ,now :float )->float :
-        cd =self .cooldown_remaining (now )
-        pace =0.0 if self .last_request_at <=0.0 else max (0.0 ,self .min_pacing_sec -(now -self .last_request_at ))
-        return max (cd ,pace )
-
-    def _prune_cancelled_locked (self )->None :
-        alive =[]
-        for w in self .waiters :
-            if w .cancel_check is not None and w .cancel_check ():
-                w .cancelled =True
-            else :
-                alive .append (w )
-        self .waiters =alive
-
-    def _pick_best_locked (self )->_JceWaiter |None :
-        self ._prune_cancelled_locked ()
-        if not self .waiters :
-            return None
-        # Foreground zaps always beat background 14m renewals; among foreground zaps, LIFO (latest channel) wins!
-        return max (self .waiters ,key =lambda w :(1 if w .is_foreground else 0 ,w .seq ))
-
-    def acquire (self ,*,is_foreground :bool =True ,cancel_check =None )->None :
-        with self .cond :
-            if cancel_check is not None and cancel_check ():
-                raise JceClientDisconnected ('client disconnected before JCE gate')
-            now =time .monotonic ()
-            if not self .in_flight and not self .waiters and self ._ready_delay (now )<=0.0 :
-                self .in_flight =True
-                return
-            self .seq_counter +=1
-            waiter =_JceWaiter (self .seq_counter ,is_foreground ,cancel_check )
-            self .waiters .append (waiter )
-            try :
-                while True :
-                    if waiter .cancelled or (cancel_check is not None and cancel_check ()):
-                        waiter .cancelled =True
-                        raise JceClientDisconnected ('client disconnected while waiting for JCE gate')
-                    now =time .monotonic ()
-                    delay =self ._ready_delay (now )
-                    best =self ._pick_best_locked ()
-                    if not self .in_flight and delay <=0.0 and best is waiter :
-                        self .waiters .remove (waiter )
-                        waiter .granted =True
-                        self .in_flight =True
-                        return
-                    wait_slice =0.2 if delay <=0.0 or self .in_flight else min (0.2 ,delay )
-                    self .cond .wait (timeout =max (0.02 ,wait_slice ))
-            finally :
-                if not waiter .granted and waiter in self .waiters :
-                    self .waiters .remove (waiter )
-                    self .cond .notify_all ()
-
-    def sleep_in_flight (self ,seconds :float ,cancel_check =None )->None :
-        deadline =time .monotonic ()+max (0.0 ,seconds )
-        with self .cond :
-            while True :
-                if cancel_check is not None and cancel_check ():
-                    raise JceClientDisconnected ('client disconnected during JCE retry backoff')
-                rem =deadline -time .monotonic ()
-                if rem <=0.0 :
-                    return
-                self .cond .wait (timeout =min (0.2 ,rem ))
-
-    def release (self ,*,succeeded :bool =False ,rate_limited :bool =False )->None :
-        with self .cond :
-            now =time .monotonic ()
-            self .last_request_at =now
-            if succeeded or rate_limited :
-                self .last_success_at =now
-            self .in_flight =False
-            self ._prune_cancelled_locked ()
-            self .cond .notify_all ()
-
-    def stats (self )->dict :
-        with self .cond :
-            return {
-                'in_flight':self .in_flight ,
-                'waiting':len (self .waiters ),
-                'cooldown_rem_ms':int (round (self .cooldown_remaining ()*1000.0 )),
-            }
-
-global_jce_gate =JceSignGate ()
-
-def _qua (w ,id_obj :dict |None =None ):
-    ident =id_obj or get_jce_identity ()
-    w .string (VER_NAME ,0 )
-    w .string (VER_CODE ,1 )
-    w .int (1125 ,2 )
-    w .int (2436 ,3 )
-    w .int (5 ,4 )
-    w .string ('sysver=ios27.2&device=iPhone&modify_time=&lang=zh_CN',5 )
-    w .int (1 ,6 )
-    w .int (0 ,7 )
-    w .int (0 ,8 )
-    w .string (CHAN_ID ,9 )
-    for i in range (10 ,15 ):
-        w .string ('',i )
-    w .struct (lambda ww :(ww .int (0 ,0 ),ww .byte (0 ,1 ),ww .string ('',2 )),15 )
-    w .string (ident ['tag20'],16 )
-    w .string ('',17 )
-    w .string ('',18 )
-    w .string (ident ['tag20'],20 )
-    w .string ('Unknown iPhone',21 )
-    w .int (1 ,22 )
-    w .int (0 ,23 )
-    w .int (1 ,24 )
-    w .int (0 ,25 )
-    w .int (0 ,26 )
-    w .string ('',27 )
-    w .string ('',28 )
-    w .string (ident ['tag29'],29 )
-
-def _head (w ,cmd ,reqid ,id_obj :dict |None =None ):
-    ident =id_obj or get_jce_identity ()
-    w .int (reqid ,0 )
-    w .int (cmd ,1 )
-    w .struct (lambda ww :_qua (ww ,ident ),2 )
-    w .string (APP_ID ,3 )
-    w .string (ident ['guid'],4 )
-    w .int (0 ,8 )
-    w .int (0 ,9 )
-    w .int (0 ,10 )
-    w .struct (lambda ww :ww .int (1 ,0 ),12 )
-
-def _wrap (cmd ,body ,reqid ,id_obj :dict |None =None ):
-    ident =id_obj or get_jce_identity ()
-    w =W ()
-    w .struct (lambda ww :_head (ww ,cmd ,reqid ,ident ),0 )
-    w .bytes (body ,1 )
-    w .struct (lambda ww :ww .int (0 ,0 ),2 )
-    reqcmd =w .out ()
-    inner =bytearray ([38 ])+struct .pack ('<i',len (reqcmd )+17 )+bytes ([1 ])+b'\x00'*10 +reqcmd +bytes ([40 ])
-    comp =gzip .compress (bytes (inner ))
-    out =bytearray ([19 ])+struct .pack ('>i',0 )+struct .pack ('>H',2 )+struct .pack ('>H',65281 )
-    out +=struct .pack ('>H',cmd )+struct .pack ('>H',0 )+struct .pack ('>q',reqid )
-    out +=struct .pack ('>i',531 )+struct .pack ('>i',QMF_APP_ID )+struct .pack ('>q',BIZ_ID )
-    g =ident ['guid'].encode ('ascii')[:32 ]
-    out +=g +b'\x00'*(32 -len (g ))
-    out +=struct .pack ('>b',QMF_PLATFORM )+struct .pack ('>i',QMF_CLIENT_VER )+b'\x00'*6 
-    out +=bytes ([0 ])+struct .pack ('>H',0 )+struct .pack ('>H',0 )
-    out +=struct .pack ('>i',len (inner ))+comp +bytes ([3 ])
-    struct .pack_into ('>i',out ,1 ,len (out ))
-    return bytes (out )
-
-def _unwrap (data ):
-    if data [:1 ]!=b'\x13'or data [-1 :]!=b'\x03'or len (data )<90 :
-        return None 
-    total_len =struct .unpack ('>i',data [1 :5 ])[0 ]
-    if total_len !=len (data ):
-        return None
-    flags =struct .unpack ('>i',data [21 :25 ])[0 ]
-    payload =data [89 :-1 ]
-    if flags &2 :
-        payload =gzip .decompress (payload )
-    if payload [:1 ]!=b'&'or payload [-1 :]!=b'(':
-        return None 
-    rc =R (payload [16 :-1 ]).struct ()
-    return rc .get (1 )or b''
-
-def _jce_playback_candidates (url :str )->list [str ]:
-    if not url :
-        return []
-    if not _JCE_PRIMARY_CDN_RE .match (url ):
-        return [url ]
-    bk =_JCE_PRIMARY_CDN_RE .sub (r'\1bktlivecloud-playback-cdn\2',url ,count =1 )
-    return [url ,bk ]
-
-def _jce_playlist_headers ()->dict :
-    ident =get_jce_identity ()
-    return {
-        'User-Agent':'qqlive',
-        'UID':ident ['guid'],
-        'Accept':'application/vnd.apple.mpegurl,application/x-mpegURL,*/*',
-    }
-
-class DeadHostError (RuntimeError ):
-    pass 
-
-def _send_jce_timeshift_once (body :bytes ,ident :dict )->dict :
-    CMD =25312 
-    reqid =int (time .time ()*1000 )&2147483647 
-    packet =_wrap (CMD ,body ,reqid ,ident )
-    req =urllib .request .Request ('https://jacc.ysp.cctv.cn',data =packet ,method ='POST')
-    req .add_header ('Content-Type','application/octet-stream')
-    with urllib .request .urlopen (req ,timeout =12 )as resp :
-        raw =resp .read ()
-    resp_body =_unwrap (raw )
-    if not resp_body :
-        raise RuntimeError ('bad response')
-    return R (resp_body ).struct ()
-
-def jce_timeshift_url (pid ,sid ,start ,end ,stream ='fhd',*,is_foreground :bool =True ,cancel_check =None ):
-    w =W ()
-    w .string (pid ,0 )
-    w .string (sid ,1 )
-    w .long (int (start ),2 )
-    w .long (int (end ),3 )
-    w .string (stream or 'fhd',4 )
-    body =w .out ()
-    ident =get_jce_identity ()
-    global_jce_gate .acquire (is_foreground =is_foreground ,cancel_check =cancel_check )
-    succeeded =False
-    rate_limited =False
-    try :
-        m =_send_jce_timeshift_once (body ,ident )
-        err =m .get (0 ,0 )
-        if err ==35005 :
-            global_jce_gate .last_success_at =time .monotonic ()
-            global_jce_gate .sleep_in_flight (JCE_COOLDOWN_SEC ,cancel_check =cancel_check )
-            m =_send_jce_timeshift_once (body ,ident )
-            err =m .get (0 ,0 )
-            if err ==35005 :
-                rate_limited =True
-        if err !=0 :
-            raise RuntimeError (m .get (1 ,'errCode=%s'%err ))
-        url =m .get (2 ,'')
-        if not url :
-            raise RuntimeError ('empty m3u8')
-        if 'liverecord.video.cloud.cctv.com'in url :
-            succeeded =True
-            raise DeadHostError ('dead cdn host')
-        succeeded =True
-        return url
-    finally :
-        global_jce_gate .release (succeeded =succeeded ,rate_limited =rate_limited )
 _CK_PLATFORM =4330403 
 _CK_APPVER ='V8.22.1035.3031'
 _CK_TEA =bytes .fromhex ('59b2f7cf725ef43c34fdd7c123411ed3')
@@ -2558,14 +2243,60 @@ def _ckey (channel_id ):
     b64 =base64 .b64encode (enc ).decode ().replace ('+','_').replace ('/','-').rstrip ('=')
     return {'cKey':'--01'+b64 ,'guid':guid ,'ts':ts ,'flowId':'%s_%d'%(uuid .uuid4 ().hex .upper (),_CK_PLATFORM )}
 _BK_H264 =base64 .b64encode (b'H(30:1080,60:1080|30:1080,60:1080)').decode ()
-def bk_playurls (channel_id ,live_pid ,defn ='fhd'):
+def _is_valid_bk_url (u :str )->bool :
+    try :
+        parsed =urllib .parse .urlsplit (u )
+    except ValueError :
+        return False 
+    if parsed .scheme not in ('http','https'):
+        return False 
+    h =(parsed .hostname or '').lower ()
+    return any (h ==s or h .endswith ('.'+s )for s in ('cctv.cn','cctv.com','cctvpic.com','citvc.com','yangshipin.cn','cntv.cn','cntv.com'))
+def _unpack_bk_playurls (res )->tuple [list [str ],dict ]:
+    if isinstance (res ,tuple )and len (res )==2 :
+        return list (res [0 ]),dict (res [1 ]or {})
+    return list (res ),{}
+BK_API_HOSTS =('liveinfo.ysp.cctv.cn','bkliveinfo.ysp.cctv.cn')
+
+def bk_playurls (channel_id ,live_pid ,defn ='fhd',wait_limit :bool =True ,playbacktime :int =0 ):
+    if wait_limit :
+        global_flow_limiter .wait_slot ()
+    else :
+        time .sleep (0.03 )
     t =_ckey (channel_id )
-    q =urllib .parse .urlencode ({'atime':'120','livepid':live_pid ,'cnlid':channel_id ,'appVer':_CK_APPVER ,'app_version':'300090','caplv':'1','cmd':'2','defn':defn ,'device':'iPhone','encryptVer':'4.2','getpreviewinfo':'0','hevclv':'0','lang':'zh-Hans_CN','livequeue':'0','logintype':'1','nettype':'1','newnettype':'1','newplatform':str (_CK_PLATFORM ),'platform':str (_CK_PLATFORM ),'sdtfrom':'v3021','spacode':'23','spaudio':'1','spdemuxer':'6','spdrm':'2','spdynamicrange':'1','spflv':'1','spflvaudio':'1','sphdrfps':'60','sphttps':'1','spvcode':_BK_H264 ,'spvideo':'4','stream':'1','system':'1','sysver':'ios18.2.1','uhd_flag':'0','cKey':t ['cKey'],'guid':t ['guid'],'fntick':str (t ['ts']),'flowid':t ['flowId'],'playbacktime':'0'})
-    req =urllib .request .Request ('https://bkliveinfo.ysp.cctv.cn/?'+q ,headers ={'User-Agent':'qqlive','Accept':'application/json'})
-    with urllib .request .urlopen (req ,timeout =5 )as r :
-        p =json .loads (r .read ().decode ())
-    if int (p .get ('iretcode',-1 ))!=0 :
-        raise RuntimeError ('iretcode=%s %s'%(p .get ('iretcode'),p .get ('errinfo','')))
+    q =urllib .parse .urlencode ({'atime':'120','livepid':live_pid ,'cnlid':channel_id ,'appVer':_CK_APPVER ,'app_version':'300090','caplv':'1','cmd':'2','defn':defn ,'device':'iPhone','encryptVer':'4.2','getpreviewinfo':'0','hevclv':'0','lang':'zh-Hans_CN','livequeue':'0','logintype':'1','nettype':'1','newnettype':'1','newplatform':str (_CK_PLATFORM ),'platform':str (_CK_PLATFORM ),'sdtfrom':'v3021','spacode':'23','spaudio':'1','spdemuxer':'6','spdrm':'2','spdynamicrange':'1','spflv':'1','spflvaudio':'1','sphdrfps':'60','sphttps':'1','spvcode':_BK_H264 ,'spvideo':'4','stream':'1','system':'1','sysver':'ios18.2.1','uhd_flag':'0','cKey':t ['cKey'],'guid':t ['guid'],'fntick':str (t ['ts']),'flowid':t ['flowId'],'playbacktime':str (int (playbacktime ))})
+    last_err = None
+    p = None
+    for api_host in BK_API_HOSTS:
+        api_url = f'https://{api_host}/?' + q
+        raw_body = b''
+        try:
+            for api_try in range(2):
+                try:
+                    if _bk_http_open is _ORIG_BK_HTTP_OPEN:
+                        _st, _hdrs, _fu, raw_body = _bk_http_open(api_url, {'User-Agent': 'qqlive'}, 'application/json', 'GET', timeout=5.0)
+                    else:
+                        req = urllib.request.Request(api_url, headers={'User-Agent': 'qqlive', 'Accept': 'application/json'})
+                        with urllib.request.urlopen(req, timeout=5.0) as r:
+                            raw_body = r.read()
+                    break
+                except (http.client.HTTPException, OSError):
+                    if api_try == 0 and urllib.request.urlopen is _ORIG_URLOPEN:
+                        time.sleep(0.1)
+                        continue
+                    raise
+            p = json.loads(raw_body.decode('utf-8', 'replace'))
+        except Exception as exc:
+            last_err = exc
+            p = None
+            continue
+        if int(p.get('iretcode', -1)) != 0:
+            last_err = RuntimeError('iretcode=%s %s' % (p.get('iretcode'), p.get('errinfo', '')))
+            p = None
+            continue
+        break
+    if p is None:
+        raise last_err if last_err is not None else RuntimeError('bk api failed')
     urls =[]
     if p .get ('playurl'):
         urls .append (p ['playurl'])
@@ -2575,90 +2306,948 @@ def bk_playurls (channel_id ,live_pid ,defn ='fhd'):
             urls .append (it if isinstance (it ,str )else it .get ('url')or it .get ('playurl')or '')
     elif isinstance (bu ,str ):
         urls +=[x for x in re .split ('[;,]',bu )if x .strip ()]
-    urls =[u for u in dict .fromkeys (urls )if u and '.cctv.'in u ]
+    urls =[u for u in dict .fromkeys (urls )if u and _is_valid_bk_url (u )]
     if not urls :
         raise RuntimeError ('no playurl')
-    urls .sort (key =lambda u :(0 if 'bklive-'in u else 1 ,u ))
-    return urls 
-def fetch_abs_playlist (url ,depth =0 ,headers :dict |None =None ,timeout :float =8.0 ):
-    req_headers =dict (headers )if headers else {'User-Agent':'qqlive','Referer':'https://live.cctv.cn/','Accept':'application/vnd.apple.mpegurl,application/json,*/*'}
-    req =urllib .request .Request (url ,headers =req_headers )
-    with urllib .request .urlopen (req ,timeout =timeout )as r :
-        text =r .read ().decode ('utf-8','replace')
-        final =r .geturl ()
-    if depth <2 :
-        lines =text .splitlines ()
-        for i ,ln in enumerate (lines ):
-            if ln .strip ().startswith ('#EXT-X-STREAM-INF'):
-                for j in range (i +1 ,len (lines )):
-                    s =lines [j ].strip ()
-                    if s and (not s .startswith ('#')):
-                        return fetch_abs_playlist (urllib .parse .urljoin (final ,s ),depth +1 ,headers =req_headers ,timeout =timeout )
-                break 
-    out =[]
-    for ln in text .splitlines ():
-        s =ln .strip ()
-        if s and (not s .startswith ('#')):
-            out .append (urllib .parse .urljoin (final ,s ))
+    headers ={}
+    supplied =p .get ('http_header')
+    if isinstance (supplied ,dict ):
+        for key ,value in supplied .items ():
+            if key .lower ()not in ('uid','user-agent')or not isinstance (value ,str ):
+                continue 
+            if value and value .isascii ()and value .isprintable ():
+                headers [key ]=header_value_clean (value )
+    return urls ,headers 
+_ORIG_BK_PLAYURLS =bk_playurls 
+def bk_request (url :str ,headers :dict |None =None ,accept :str ='*/*',method :str ='GET')->urllib .request .Request :
+    req =urllib .request .Request (url ,method =method ,headers ={
+    'User-Agent':'qqlive',
+    'Referer':'https://live.cctv.cn/',
+    'Accept':accept ,
+    })
+    if headers and url .startswith ('https://')and _is_valid_bk_url (url ):
+        for key ,value in headers .items ():
+            req .remove_header (key .capitalize ())
+            req .add_unredirected_header (key ,value )
+    return req 
+_dns_cache :dict [tuple [str ,int ],tuple [float ,list ]]={}
+_dns_cache_lock =threading .Lock ()
+def _dns_resolve_cached (host :str ,port :int )->list :
+    key =((host or '').lower (),int (port ))
+    now_m =time .monotonic ()
+    with _dns_cache_lock :
+        cached =_dns_cache .get (key )
+        if cached and now_m <cached [0 ]and cached [1 ]:
+            return list (cached [1 ])
+    raw =socket .getaddrinfo (host ,port ,0 ,socket .SOCK_STREAM )
+    if not raw :
+        return []
+    ordered =sorted (raw ,key =lambda r :0 if r [0 ]==socket .AF_INET else 1 )
+    with _dns_cache_lock :
+        if len (_dns_cache )>=256 :
+            _dns_cache .clear ()
+        _dns_cache [key ]=(time .monotonic ()+60.0 ,ordered )
+    return list (ordered )
+def _dns_rotate_failed (host :str ,port :int ,failed_res )->None :
+    key =((host or '').lower (),int (port ))
+    with _dns_cache_lock :
+        cached =_dns_cache .get (key )
+        if cached and len (cached [1 ])>1 and failed_res in cached [1 ]:
+            rest =[r for r in cached [1 ]if r !=failed_res ]+[failed_res ]
+            _dns_cache [key ]=(cached [0 ],rest )
+def _create_bounded_socket (host :str ,port :int ,timeout :float |None ,source_address =None ):
+    if timeout is None or timeout <=0 :
+        return socket .create_connection ((host ,port ),timeout ,source_address )
+    deadline =time .monotonic ()+float (timeout )
+    addrs =_dns_resolve_cached (host ,port )
+    if not addrs :
+        raise OSError ('getaddrinfo returns an empty list')
+    last_err =None 
+    per_try_cap =max (1.2 ,float (timeout )/min (len (addrs ),2 ))
+    for idx ,res in enumerate (addrs ):
+        rem =deadline -time .monotonic ()
+        if rem <=0.05 and idx >0 :
+            break 
+        af ,socktype ,proto ,_canon ,sa =res 
+        sock =None 
+        try :
+            sock =socket .socket (af ,socktype ,proto )
+            sock .settimeout (max (0.2 ,min (rem ,per_try_cap if idx <len (addrs )-1 else rem )))
+            if source_address :
+                sock .bind (source_address )
+            sock .connect (sa )
+            sock .settimeout (float (timeout ))
+            return sock 
+        except OSError as exc :
+            last_err =exc 
+            _dns_rotate_failed (host ,port ,res )
+            if sock is not None :
+                try :
+                    sock .close ()
+                except Exception :
+                    pass 
+    if last_err is not None :
+        raise last_err 
+    raise TimeoutError ('timed out')
+class _BoundedHTTPConnection (http .client .HTTPConnection ):
+    def connect (self ):
+        self .sock =_create_bounded_socket (self .host ,self .port ,self .timeout ,self .source_address )
+        if self ._tunnel_host :
+            self ._tunnel ()
+class _BoundedHTTPSConnection (http .client .HTTPSConnection ):
+    def connect (self ):
+        self .sock =_create_bounded_socket (self .host ,self .port ,self .timeout ,self .source_address )
+        if self ._tunnel_host :
+            server_hostname =self ._tunnel_host 
+            self ._tunnel ()
         else :
-            out .append (ln )
-    return '\n'.join (out )
-
-_catchup_url_cache :collections .OrderedDict [tuple [str ,int ,int ],tuple [str ,float ]] =collections .OrderedDict ()
-_catchup_cache_lock =threading .Lock ()
-
-def _get_cached_catchup_url (key :tuple [str ,int ,int ])->str |None :
-    now =time .time ()
-    with _catchup_cache_lock :
-        item =_catchup_url_cache .get (key )
-        if not item :
-            return None
-        url ,exp =item
-        if now >=exp :
-            _catchup_url_cache .pop (key ,None )
-            return None
-        _catchup_url_cache .move_to_end (key )
-        return url
-
-def _set_cached_catchup_url (key :tuple [str ,int ,int ],url :str )->None :
-    now =time .time ()
-    with _catchup_cache_lock :
-        _catchup_url_cache [key ]=(url ,now +JCE_CATCHUP_CACHE_TTL )
-        _catchup_url_cache .move_to_end (key )
-        while len (_catchup_url_cache )>JCE_CATCHUP_CACHE_MAX :
-            _catchup_url_cache .popitem (last =False )
-
-def _evict_cached_catchup_url (key :tuple [str ,int ,int ])->None :
-    with _catchup_cache_lock :
-        _catchup_url_cache .pop (key ,None )
-
-def fetch_jce_catchup_playlist (ch ,start_ts :int ,end_ts :int ,cancel_check =None )->str :
-    cache_key =(ch .slug ,int (start_ts ),int (end_ts ))
-    headers =_jce_playlist_headers ()
-    for attempt in range (2 ):
-        cached_url =_get_cached_catchup_url (cache_key )if attempt ==0 else None
-        if cached_url :
-            m3u8_url =cached_url
-        else :
-            m3u8_url =jce_timeshift_url (ch .pid ,ch .sid ,start_ts ,end_ts ,ch .defn ,is_foreground =True ,cancel_check =cancel_check )
-            _set_cached_catchup_url (cache_key ,m3u8_url )
-        last_err =None
-        for cand in _jce_playback_candidates (m3u8_url ):
+            server_hostname =self .host 
+        if self .timeout is not None and self .timeout >0 :
+            self .sock .settimeout (max (0.8 ,min (float (self .timeout ),4.0 )))
+        self .sock =self ._context .wrap_socket (self .sock ,server_hostname =server_hostname )
+        if self .timeout is not None and self .timeout >0 :
+            self .sock .settimeout (float (self .timeout ))
+class _BKConnPool :
+    def __init__ (self ,max_per_origin :int =2 ,ttl :float =25.0 ,max_keys :int =32 ):
+        self ._max =max_per_origin 
+        self ._ttl =ttl 
+        self ._max_keys =max_keys 
+        self ._lock =threading .Lock ()
+        self ._idle :collections .OrderedDict [tuple [str ,str ,int ,str ],list ]=collections .OrderedDict ()
+        self ._ssl_ctx =ssl .create_default_context ()
+    def acquire (self ,scheme :str ,host :str ,port :int ,timeout :float ,uid :str =''):
+        key =(scheme ,host .lower (),port ,uid )
+        now =time .monotonic ()
+        stale =[]
+        conn =None 
+        with self ._lock :
+            bucket =self ._idle .get (key )
+            if bucket :
+                while bucket :
+                    c ,exp =bucket .pop ()
+                    if now <exp and c .sock is not None :
+                        conn =c 
+                        break 
+                    stale .append (c )
+                if not bucket :
+                    self ._idle .pop (key ,None )
+        for c in stale :
             try :
-                pl =fetch_abs_playlist (cand ,headers =headers ,timeout =8.0 )
-                if '#EXTM3U'in pl :
-                    if cand !=m3u8_url :
-                        _set_cached_catchup_url (cache_key ,cand )
-                    return pl
-                last_err =RuntimeError ('invalid catchup playlist')
-            except Exception as e :
-                last_err =e
-        if cached_url :
-            _evict_cached_catchup_url (cache_key )
+                c .close ()
+            except Exception :
+                pass 
+        if conn is not None :
+            if conn .sock is not None :
+                conn .sock .settimeout (timeout )
+            return conn ,True 
+        if scheme =='https':
+            return _BoundedHTTPSConnection (host ,port ,timeout =timeout ,context =self ._ssl_ctx ),False 
+        return _BoundedHTTPConnection (host ,port ,timeout =timeout ),False 
+    def release (self ,scheme :str ,host :str ,port :int ,conn ,uid :str ='')->None :
+        if conn is None or conn .sock is None :
+            try :
+                if conn is not None :
+                    conn .close ()
+            except Exception :
+                pass 
+            return 
+        key =(scheme ,host .lower (),port ,uid )
+        drops =[]
+        with self ._lock :
+            bucket =self ._idle .get (key )
+            if bucket is None :
+                while len (self ._idle )>=self ._max_keys :
+                    _k ,evicted =self ._idle .popitem (last =False )
+                    drops .extend (c for c ,_ in evicted )
+                bucket =[]
+                self ._idle [key ]=bucket 
+            else :
+                self ._idle .move_to_end (key )
+            if len (bucket )>=self ._max :
+                drop_c ,_ =bucket .pop (0 )
+                drops .append (drop_c )
+            bucket .append ((conn ,time .monotonic ()+self ._ttl ))
+        for drop in drops :
+            try :
+                drop .close ()
+            except Exception :
+                pass 
+_bk_conn_pool =_BKConnPool ()
+def _has_http_proxy ()->bool :
+    for k in ('http_proxy','https_proxy','all_proxy'):
+        if os .environ .get (k )or os .environ .get (k .upper ()):
+            return True 
+    return bool (urllib .request .getproxies ())
+def _bk_build_headers (url :str ,headers :dict |None ,accept :str ,range_header :str |None =None )->dict :
+    out ={
+    'User-Agent':'qqlive',
+    'Referer':'https://live.cctv.cn/',
+    'Accept':accept ,
+    'Connection':'keep-alive',
+    }
+    if headers and url .startswith ('https://')and _is_valid_bk_url (url ):
+        for key ,value in headers .items ():
+            for exist in list (out .keys ()):
+                if exist .lower ()==key .lower ():
+                    out .pop (exist ,None )
+            out [key ]=value 
+    if range_header :
+        out ['Range']=header_value_clean (range_header )
+    return out 
+def _bk_read_exact_limit (resp ,limit :int ,deadline :float |None =None )->bytes :
+    buf =bytearray ()
+    while len (buf )<limit :
+        if deadline is not None and time .monotonic ()>=deadline :
+            raise TimeoutError ('timed out')
+        chunk =resp .read (min (262144 ,limit -len (buf )))
+        if not chunk :
+            break 
+        buf .extend (chunk )
+    return bytes (buf )
+def _bk_http_open (url :str ,headers :dict |None =None ,accept :str ='*/*',method :str ='GET',timeout :float =8.0 ,range_header :str |None =None ,max_bytes :int =35 *1024 *1024 ,probe_bytes :int |None =None ):
+    if urllib .request .urlopen is not _ORIG_URLOPEN or _has_http_proxy ():
+        req =bk_request (url ,headers ,accept ,method )
+        if range_header :
+            req .add_header ('Range',header_value_clean (range_header ))
+        with urllib .request .urlopen (req ,timeout =timeout )as r :
+            final_url =(r .geturl ()if hasattr (r ,'geturl')else '')or url 
+            hdrs =getattr (r ,'headers',None )or {}
+            status =getattr (r ,'status',200 )
+            if method =='HEAD':
+                r .read ()
+                body =b''
+            elif probe_bytes :
+                body =_bk_read_exact_limit (r ,probe_bytes )
+            else :
+                body =r .read ()
+            if method !='HEAD'and not probe_bytes and len (body )>max_bytes :
+                raise http .client .HTTPException ('response too large')
+            return status ,hdrs ,final_url ,body 
+    current_url =url 
+    orig_origin =urllib .parse .urlsplit (url )[:2 ]
+    for _hop in range (4 ):
+        parts =urllib .parse .urlsplit (current_url )
+        scheme =parts .scheme .lower ()
+        host =parts .hostname 
+        if scheme not in ('http','https')or not host :
+            raise ValueError (f'invalid url: {current_url }')
+        port =parts .port or (443 if scheme =='https'else 80 )
+        path =(parts .path or '/')+(('?'+parts .query )if parts .query else '')
+        use_hdrs =dict (headers )if (headers and parts [:2 ]==orig_origin )else {k :v for k ,v in (headers or {}).items ()if k .lower ()!='uid'}
+        req_headers =_bk_build_headers (current_url ,use_hdrs ,accept ,range_header )
+        uid =next ((v for k ,v in req_headers .items ()if k .lower ()=='uid'),'')
+        for sock_try in range (2 ):
+            conn ,reused =_bk_conn_pool .acquire (scheme ,host ,port ,timeout ,uid )
+            partial_buf =bytearray ()
+            status =0 
+            hdrs =None 
+            cl_val =None 
+            try :
+                conn .request (method ,path ,headers =req_headers )
+                resp =conn .getresponse ()
+                status =resp .status 
+                hdrs =resp .headers 
+                cl_val =resp .getheader ('Content-Length')
+                read_dl =time .monotonic ()+(max (2.5 ,float (timeout )*1.6 )if probe_bytes else max (14.0 ,float (timeout )*2.5 ))
+                if method =='HEAD':
+                    resp .read ()
+                    body =b''
+                elif probe_bytes :
+                    body =_bk_read_exact_limit (resp ,probe_bytes ,deadline =read_dl )
+                else :
+                    while len (partial_buf )<=max_bytes :
+                        if time .monotonic ()>=read_dl :
+                            raise TimeoutError ('timed out')
+                        chunk =resp .read (min (262144 ,max_bytes +1 -len (partial_buf )))
+                        if not chunk :
+                            break 
+                        partial_buf .extend (chunk )
+                    body =bytes (partial_buf )
+                if method !='HEAD'and not probe_bytes and len (body )>max_bytes :
+                    conn .close ()
+                    raise http .client .HTTPException ('response too large')
+                if method !='HEAD'and cl_val and cl_val .strip ().isdigit ():
+                    total_int =int (cl_val .strip ())
+                    exp_len =min (probe_bytes ,total_int )if probe_bytes else total_int 
+                    if len (body )<exp_len :
+                        conn .close ()
+                        raise http .client .IncompleteRead (body ,exp_len -len (body ))
+                full_probe =bool (probe_bytes and status ==206 and cl_val and cl_val .strip ().isdigit ()and len (body )==int (cl_val .strip ()))
+                keep =200 <=status <300 and not resp .will_close and (not probe_bytes or full_probe )
+                ctype =(hdrs .get ('Content-Type')or '').lower ()
+                if ctype .startswith ('text/html')or (method !='HEAD'and not body ):
+                    keep =False 
+                if keep :
+                    _bk_conn_pool .release (scheme ,host ,port ,conn ,uid )
+                else :
+                    conn .close ()
+                break 
+            except (http .client .RemoteDisconnected ,http .client .BadStatusLine ,http .client .ImproperConnectionState ,ConnectionResetError ,BrokenPipeError ):
+                try :
+                    conn .close ()
+                except Exception :
+                    pass 
+                if sock_try ==0 and not partial_buf :
+                    time .sleep (0.08 )
+                    continue 
+                raise 
+            except (http .client .IncompleteRead ,TimeoutError ,socket .timeout )as exc :
+                try :
+                    conn .close ()
+                except Exception :
+                    pass 
+                if reused and sock_try ==0 and not partial_buf and not (isinstance (exc ,http .client .IncompleteRead )and exc .partial ):
+                    continue 
+                raise 
+            except Exception :
+                try :
+                    conn .close ()
+                except Exception :
+                    pass 
+                raise 
+        if status in (301 ,302 ,303 ,307 ,308 ):
+            loc =hdrs .get ('Location')or hdrs .get ('location')
+            if loc :
+                next_url =urllib .parse .urljoin (current_url ,loc )
+                if not _is_valid_bk_url (next_url ):
+                    raise urllib .error .HTTPError (next_url ,403 ,'Forbidden redirect target',hdrs ,None )
+                current_url =next_url 
+                continue 
+        if status >=400 :
+            raise urllib .error .HTTPError (current_url ,status ,f'HTTP {status }',hdrs ,io .BytesIO (body ))
+        return status ,hdrs ,current_url ,body 
+    raise http .client .HTTPException ('too many redirects')
+_ORIG_BK_HTTP_OPEN =_bk_http_open 
+def _bk_fetch_ts_via_ranges (url :str ,headers :dict |None =None ,timeout :float =6.0 ,initial_buf :bytes =b'',total_len :int |None =None ,max_bytes :int =35 *1024 *1024 ,base_headers =None ):
+    buf =bytearray (initial_buf )
+    step_size =1048576 
+    out_hdrs =dict (base_headers .items ())if base_headers and hasattr (base_headers ,'items')else {}
+    for _step in range (24 ):
+        if total_len is not None and len (buf )>=total_len :
+            break 
+        end_b =min (total_len -1 ,len (buf )+step_size -1 )if total_len is not None else (len (buf )+step_size -1 )
+        r_spec =f'bytes={len (buf )}-{end_b }'
+        try :
+            st ,rh ,final_u ,chunk =_bk_http_open (url ,headers ,'*/*','GET',timeout =timeout ,range_header =r_spec ,max_bytes =max_bytes )
+        except http .client .IncompleteRead as e :
+            if not e .partial :
+                raise 
+            chunk =e .partial 
+            st =206 
+            rh ={}
+            final_u =url 
+        if st ==200 and len (buf )==0 :
+            return st ,rh ,final_u ,chunk 
+        if st !=206 or not chunk :
+            raise http .client .IncompleteRead (bytes (buf ),(total_len -len (buf ))if total_len else step_size )
+        if not out_hdrs and hasattr (rh ,'items'):
+            out_hdrs =dict (rh .items ())
+        if total_len is None and hasattr (rh ,'get'):
+            cr =rh .get ('Content-Range')or rh .get ('content-range')or ''
+            if '/'in cr :
+                tot_s =cr .rsplit ('/',1 )[-1 ].strip ()
+                if tot_s .isdigit ():
+                    total_len =int (tot_s )
+                    if total_len >max_bytes :
+                        raise http .client .HTTPException ('response too large')
+        buf .extend (chunk )
+        if total_len is None and len (chunk )<step_size :
+            total_len =len (buf )
+            break 
+    if total_len is not None and len (buf )<total_len :
+        raise http .client .IncompleteRead (bytes (buf ),total_len -len (buf ))
+    body =bytes (buf [:total_len ])if total_len is not None else bytes (buf )
+    clean_hdrs ={k :v for k ,v in out_hdrs .items ()if k .lower ()not in ('content-range','content-length')}
+    clean_hdrs .setdefault ('Content-Type','video/mp2t')
+    clean_hdrs .setdefault ('Accept-Ranges','bytes')
+    clean_hdrs ['Content-Length']=str (len (body ))
+    return 200 ,clean_hdrs ,url ,body 
+def fetch_abs_playlist (url ,depth =0 ,headers :dict |None =None ,timeout :float =8.0 ):
+    _st ,_hdrs ,final ,raw =_bk_http_open (url ,headers ,'application/vnd.apple.mpegurl,application/json,*/*','GET',timeout )
+    text =raw .decode ('utf-8','replace')
+    if depth <2 and '#EXT-X-STREAM-INF'in text :
+        variant =highest_muxed_variant (text )
+        if not variant :
+            lines =text .splitlines ()
+            for i ,ln in enumerate (lines ):
+                if ln .strip ().startswith ('#EXT-X-STREAM-INF'):
+                    for j in range (i +1 ,len (lines )):
+                        s =lines [j ].strip ()
+                        if s and (not s .startswith ('#')):
+                            variant =s 
+                            break 
+                    break 
+        if variant :
+            next_url =urllib .parse .urljoin (final ,variant )
+            origin =urllib .parse .urlsplit (url )[:2 ]
+            same_origin =origin ==urllib .parse .urlsplit (final )[:2 ]==urllib .parse .urlsplit (next_url )[:2 ]
+            next_headers =dict (headers )if (headers and same_origin )else {}
+            return fetch_abs_playlist (next_url ,depth +1 ,headers =next_headers ,timeout =timeout )
+    return rewrite_playlist_urls (text ,final )
+
+BK_CATCHUP_CACHE_MAX =64 
+_bk_catchup_cache :collections .OrderedDict [tuple [str ,int ,int ],dict ]=collections .OrderedDict ()
+_bk_catchup_lock =threading .Lock ()
+_bk_catchup_inflight :dict [tuple [str ,int ,int ,str ],dict ]={}
+_active_catchup_count =0
+_active_catchup_lock =threading .Lock ()
+
+BK_VOD_SESSION_MAX =64
+BK_VOD_SESSION_TTL =3600.0
+_bk_vod_sessions :collections .OrderedDict [str ,dict ]=collections .OrderedDict ()
+_bk_vod_lock =threading .Lock ()
+_BK_SEQ_SEG_RE =re .compile (r'^(.*/\d+-\d+-)(\d+)(\.ts(?:\?.*)?)$')
+
+def _is_drm_encrypted_playlist (playlist :str )->bool :
+    for line in str (playlist or '').splitlines ():
+        s =line .strip ()
+        if not s .startswith (('#EXT-X-KEY:','#EXT-X-SESSION-KEY:')):
             continue
-        if last_err :
-            raise last_err
-    raise RuntimeError ('catchup playlist unavailable')
+        upper =s .upper ()
+        if 'METHOD=SM4-CBC'in upper or 'METHOD=SAMPLE-AES'in upper or 'URN:UUID:3D5E6D35-9B9A-41E8-B843-DD3C6E72C42C'in upper :
+            return True
+    return False
+
+def _parse_bk_playlist_entries (playlist :str )->list [dict ]:
+    entries :list [dict ]=[]
+    cur_pdt :float |None =None
+    cur_pdt_raw :str |None =None
+    cur_dur :float |None =None
+    for line in playlist .splitlines ():
+        s =line .strip ()
+        if s .startswith ('#EXT-X-PROGRAM-DATE-TIME:'):
+            cur_pdt_raw =s .split (':',1 )[1 ].strip ()
+            cur_pdt =_parse_pdt_ts (cur_pdt_raw )
+            continue
+        if s .startswith ('#EXTINF:'):
+            try :
+                cur_dur =float (s [8 :].split (',',1 )[0 ].strip ())
+            except ValueError :
+                cur_dur =None
+            continue
+        if s and not s .startswith ('#'):
+            entries .append ({'url':s ,'dur':cur_dur ,'pdt':cur_pdt ,'pdt_raw':cur_pdt_raw })
+            cur_pdt =None
+            cur_pdt_raw =None
+            cur_dur =None
+    return entries
+
+_bk_host_penalty_until :dict [tuple [str ,str ],float ]={}
+_bk_host_penalty_lock =threading .Lock ()
+
+def _bk_mark_host_slow (url :str )->None :
+    if bk_playurls is not _ORIG_BK_PLAYURLS or _bk_http_open is not _ORIG_BK_HTTP_OPEN :
+        return 
+    orig =urllib .parse .urlsplit (url )[:2 ]
+    if len (orig )==2 and orig [0 ]=='https'and orig [1 ]:
+        with _bk_host_penalty_lock :
+            if len (_bk_host_penalty_until )>=64 :
+                _bk_host_penalty_until .clear ()
+            _bk_host_penalty_until [orig ]=time .monotonic ()+180.0 
+
+def _bk_clear_host_slow (url :str )->None :
+    orig =urllib .parse .urlsplit (url )[:2 ]
+    if len (orig )==2 and orig [1 ]:
+        with _bk_host_penalty_lock :
+            _bk_host_penalty_until .pop (orig ,None )
+
+def _bk_is_host_penalized (orig :tuple )->bool :
+    if bk_playurls is not _ORIG_BK_PLAYURLS or _bk_http_open is not _ORIG_BK_HTTP_OPEN :
+        return False 
+    with _bk_host_penalty_lock :
+        until =_bk_host_penalty_until .get (orig ,0.0 )
+        if until and time .monotonic ()<until :
+            return True 
+        if until :
+            _bk_host_penalty_until .pop (orig ,None )
+        return False 
+
+def _prefer_bk_playback_urls (urls :list [str ],preferred_origin :tuple |None =None )->list [str ]:
+    def _rank (u :str )->int :
+        orig =urllib .parse .urlsplit (u )[:2 ]
+        if preferred_origin and len (preferred_origin )==2 and orig ==preferred_origin :
+            return 0
+        host =(orig [1 ]or '').lower ()if len (orig )==2 else ''
+        if 'bktlivecloud-playback-cdn' in host :
+            return 5
+        if _bk_is_host_penalized (orig ):
+            return 4
+        if 'tlivecloud-playback-cdn' in host :
+            return 1
+        return 2
+    return sorted (urls ,key =_rank )
+
+def _replace_url_origin (url :str ,scheme :str ,netloc :str )->str :
+    p =urllib .parse .urlsplit (url )
+    return urllib .parse .urlunsplit ((scheme ,netloc ,p .path ,p .query ,p .fragment ))
+
+def _resolve_bk_point (ch ,playback_ts :int ,validate_first :bool =False ,deadline_sec :float =14.0 ,max_rounds :int =6 ,preferred_origin :tuple |None =None )->dict :
+    last_err ='bk catchup unavailable'
+    deadline =time .monotonic ()+deadline_sec
+    api_fails =0
+    for _round_idx in range (max (1 ,int (max_rounds ))):
+        if _round_idx >0 and time .monotonic ()>=deadline :
+            break
+        try :
+            urls ,hdrs =_unpack_bk_playurls (bk_playurls (ch .sid ,ch .pid ,ch .defn ,wait_limit =False ,playbacktime =playback_ts ))
+            api_fails =0
+        except Exception as e :
+            if _is_bk_copyright_error (str (e )):
+                raise
+            last_err =f'{type (e ).__name__ }: {e }'
+            api_fails +=1
+            if api_fails >=4 :
+                break
+            if bk_playurls is _ORIG_BK_PLAYURLS :
+                time .sleep (0.35 *api_fails )
+            continue
+        ordered_urls =_prefer_bk_playback_urls (urls ,preferred_origin )[:4 ]
+        pl_timeout =3.0 if len (ordered_urls )>1 else 5.0
+        for cand in ordered_urls :
+            if time .monotonic ()>=deadline :
+                break
+            alt_hosts =_bk_alt_hosts (urls ,cand )
+            try :
+                pl =fetch_abs_playlist (cand ,headers =hdrs ,timeout =pl_timeout )
+                if not pl .lstrip ().startswith ('#EXTM3U')or '#EXTINF:'not in pl :
+                    last_err ='invalid bk catchup playlist'
+                    continue
+                if _is_drm_encrypted_playlist (pl ):
+                    raise RuntimeError ('ChinaDRM (SM4-CBC) 加密流暂不支持第三方解密')
+                entries =_parse_bk_playlist_entries (pl )
+                if not entries :
+                    last_err ='empty bk catchup playlist'
+                    continue
+                chosen_url =cand
+                if validate_first :
+                    first_seg =entries [0 ]['url']
+                    if first_seg and _is_valid_bk_url (first_seg ):
+                        ok_seg ,seg_err =_bk_validate_first_segment (first_seg ,cand ,hdrs ,alt_hosts =alt_hosts ,lightweight =True )
+                        if not ok_seg :
+                            last_err =seg_err or 'bk catchup first segment invalid'
+                            continue
+                        if isinstance (seg_err ,tuple )and len (seg_err )==2 :
+                            cand_parts =urllib .parse .urlsplit (cand )[:2 ]
+                            if seg_err !=cand_parts :
+                                chosen_url =_replace_url_origin (cand ,seg_err [0 ],seg_err [1 ])
+                                alt_hosts =_bk_alt_hosts (urls ,chosen_url )
+                                old_origin =f'{cand_parts [0 ]}://{cand_parts [1 ]}'
+                                new_origin =f'{seg_err [0 ]}://{seg_err [1 ]}'
+                                pl =pl .replace (old_origin ,new_origin )
+                                for entry in entries :
+                                    if urllib .parse .urlsplit (entry ['url'])[:2 ]==cand_parts :
+                                        entry ['url']=_replace_url_origin (entry ['url'],seg_err [0 ],seg_err [1 ])
+                cp =urllib .parse .urlsplit (chosen_url )
+                all_alt_hosts =tuple (dict .fromkeys (([(cp .scheme ,cp .netloc )]if cp .scheme =='https'and cp .netloc else [])+list (alt_hosts )))
+                return {
+                'm3u8_url':chosen_url ,
+                'alt_hosts':all_alt_hosts ,
+                'headers':dict (hdrs ),
+                'entries':entries ,
+                'playlist':pl ,
+                'mono_ts':time .monotonic (),
+                }
+            except urllib .error .HTTPError as e :
+                last_err =f'HTTPError: {e }'
+            except (http .client .HTTPException ,OSError )as e :
+                _bk_mark_host_slow (cand )
+                last_err =f'{type (e ).__name__ }: {e }'
+            except Exception as e :
+                if _is_bk_copyright_error (str (e )):
+                    raise
+                last_err =f'{type (e ).__name__ }: {e }'
+    raise RuntimeError (last_err )
+_ORIG_RESOLVE_BK_POINT =_resolve_bk_point
+
+def _render_bk_vod_playlist (session :dict ,origin :str ,now_wall :float )->str :
+    origin_pfx =origin .rstrip ('/')if origin else ''
+    slug =session ['slug']
+    sid =session ['sid']
+    if session ['mode']=='seq':
+        with session ['lock']:
+            start_seq =int (session ['start_seq'])
+            avg_dur =float (session ['avg_dur'])
+            init_durs =session .get ('init_durs',{})
+            start_pdt =float (session ['start_pdt'])
+            start_pdt_raw =session .get ('start_pdt_raw')
+            is_event =bool (session .get ('is_event'))
+            if is_event :
+                est_end =start_seq +max (1 ,int ((now_wall -15.0 -start_pdt )/avg_dur ))
+                end_seq =min (start_seq +3999 ,max (int (session ['end_seq']),est_end ))
+                session ['end_seq']=end_seq
+            else :
+                end_seq =min (start_seq +3999 ,int (session ['end_seq']))
+        ptype ='EVENT'if is_event else 'VOD'
+        lines =[
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        f'#EXT-X-PLAYLIST-TYPE:{ptype }',
+        '#EXT-X-TARGETDURATION:12',
+        '#EXT-X-START:TIME-OFFSET=0',
+        f'#EXT-X-MEDIA-SEQUENCE:{start_seq }',
+        ]
+        if start_pdt_raw :
+            lines .append (f'#EXT-X-PROGRAM-DATE-TIME:{start_pdt_raw }')
+        for seq in range (start_seq ,end_seq +1 ):
+            dur =float (init_durs .get (seq ,avg_dur ))
+            lines .append (f'#EXTINF:{dur :.3f},')
+            lines .append (f'{origin_pfx }/bk-vod/{slug }/{sid }/{seq }.ts')
+        if not is_event :
+            lines .append ('#EXT-X-ENDLIST')
+        return '\n'.join (lines )+'\n'
+    total_slots =int (session ['total_slots'])
+    slot_dur =float (session ['slot_dur'])
+    slot_durs =session .get ('slot_durs',{})
+    lines =[
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-PLAYLIST-TYPE:VOD',
+    '#EXT-X-TARGETDURATION:12',
+    '#EXT-X-START:TIME-OFFSET=0',
+    '#EXT-X-MEDIA-SEQUENCE:0',
+    ]
+    if session .get ('base_pdt_raw'):
+        lines .append (f"#EXT-X-PROGRAM-DATE-TIME:{session ['base_pdt_raw']}")
+    for idx in range (total_slots ):
+        dur =float (slot_durs .get (idx ,slot_dur ))
+        lines .append (f'#EXTINF:{dur :.3f},')
+        lines .append (f'{origin_pfx }/bk-vod/{slug }/{sid }/{idx }.ts')
+    lines .append ('#EXT-X-ENDLIST')
+    return '\n'.join (lines )+'\n'
+
+def _store_bk_vod_session (sid :str ,sess :dict )->None :
+    with _bk_vod_lock :
+        _bk_vod_sessions [sid ]=sess
+        _bk_vod_sessions .move_to_end (sid )
+        while len (_bk_vod_sessions )>BK_VOD_SESSION_MAX :
+            _bk_vod_sessions .popitem (last =False )
+
+def _is_bk_copyright_error (msg :str )->bool :
+    text =str (msg or '')
+    lower =text .lower ()
+    return ('iretcode=12'in text )or ('iretcode=55'in text )or ('iretcode=57'in text )or ('版权'in text )or ('chinadrm'in lower )or ('sm4-cbc'in lower )
+
+def _parse_pdt_ts (val :str )->float |None :
+    s =val .strip ()
+    if s .upper ().endswith ('Z'):
+        s =s [:-1 ]+'+00:00'
+    try :
+        dt =datetime .datetime .fromisoformat (s )
+        if dt .tzinfo is None :
+            dt =dt .replace (tzinfo =datetime .timezone (datetime .timedelta (hours =8 )))
+        return dt .timestamp ()
+    except Exception :
+        return None
+
+def _apply_catchup_endlist (playlist :str ,start_ts :int ,end_ts :int ,now :float )->str :
+    if end_ts >=now -60 :
+        return playlist
+    lines =playlist .splitlines ()
+    header :list [str ]=[]
+    segments :list [tuple [float |None ,list [str ]]]=[]
+    cur_tags :list [str ]=[]
+    cur_pdt :float |None =None
+    in_segments =False
+    has_endlist =False
+    for line in lines :
+        stripped =line .strip ()
+        if stripped =='#EXT-X-ENDLIST':
+            has_endlist =True
+            continue
+        if stripped .startswith ('#EXT-X-PROGRAM-DATE-TIME:'):
+            in_segments =True
+            cur_pdt =_parse_pdt_ts (stripped .split (':',1 )[1 ])
+            cur_tags .append (line )
+            continue
+        if stripped .startswith (('#EXTINF:','#EXT-X-DISCONTINUITY','#EXT-X-KEY:','#EXT-X-MAP:','#EXT-X-BYTERANGE:')):
+            in_segments =True
+            cur_tags .append (line )
+            continue
+        if stripped and not stripped .startswith ('#'):
+            in_segments =True
+            cur_tags .append (line )
+            segments .append ((cur_pdt ,cur_tags ))
+            cur_tags =[]
+            cur_pdt =None
+            continue
+        if not in_segments :
+            header .append (line )
+        else :
+            cur_tags .append (line )
+    if not segments or not any (pdt is not None for pdt ,_ in segments ):
+        return playlist
+    kept :list [str ]=[]
+    kept_count =0
+    max_kept_pdt :float |None =None
+    reached_end =False
+    for pdt ,seg_lines in segments :
+        if pdt is not None and pdt >end_ts :
+            reached_end =True
+            break
+        kept .extend (seg_lines )
+        kept_count +=1
+        if pdt is not None :
+            max_kept_pdt =pdt
+    if kept_count ==0 :
+        return playlist
+    if max_kept_pdt is not None and max_kept_pdt >=end_ts -10 :
+        reached_end =True
+    if not reached_end and not has_endlist :
+        return playlist
+    out =header +kept
+    if reached_end or has_endlist :
+        out .append ('#EXT-X-ENDLIST')
+    return '\n'.join (out )+('\n'if playlist .endswith ('\n')else '')
+
+def _prefix_bk_origin (playlist :str ,origin :str )->str :
+    if not origin :
+        return playlist
+    origin =origin .rstrip ('/')
+    out =re .sub (r'(?m)^(/bk/[^\r\n]+)$',lambda m :origin +m .group (1 ),playlist )
+    return re .sub (r'(URI=")(/bk/[^"]+)(")',lambda m :m .group (1 )+origin +m .group (2 )+m .group (3 ),out )
+
+def _fetch_bk_catchup_playlist_impl (ch ,start_ts :int ,end_ts :int ,origin :str ='')->str :
+    now_wall =time .time ()
+    is_completed =end_ts <now_wall -60
+    is_long_ongoing =(not is_completed )and (now_wall -start_ts >=30 )
+    use_vod =(is_completed and (end_ts -start_ts >=30 ))or is_long_ongoing
+    sid =''
+    if use_vod :
+        sid =hashlib .sha256 (f'{ch .slug }:{int (start_ts )}:{int (end_ts )if is_completed else 0 }'.encode ('utf-8')).hexdigest ()[:16 ]
+        now_mono =time .monotonic ()
+        with _bk_vod_lock :
+            existing =_bk_vod_sessions .get (sid )
+            if existing :
+                if (now_mono -existing .get ('last_access',0 ))<BK_VOD_SESSION_TTL :
+                    existing ['last_access']=now_mono
+                    _bk_vod_sessions .move_to_end (sid )
+                else :
+                    _bk_vod_sessions .pop (sid ,None )
+                    existing =None
+        if existing :
+            return _render_bk_vod_playlist (existing ,origin ,now_wall )
+
+    cache_key =(ch .slug ,int (start_ts ),int (end_ts ))
+    first_req_ts :float |None =None
+    cached_entry =None
+    now_mono =time .monotonic ()
+    with _bk_catchup_lock :
+        item =_bk_catchup_cache .get (cache_key )
+        if item :
+            first_req_ts =item .get ('first_req_ts')
+            if now_mono <item .get ('expires_at',0 )and (now_mono -item .get ('url_ts',0 ))<=240.0 :
+                _bk_catchup_cache .move_to_end (cache_key )
+                cached_entry =dict (item )
+            else :
+                _bk_catchup_cache .pop (cache_key ,None )
+    if cached_entry :
+        c_urls =[cached_entry ['m3u8_url']]
+        for alt_s ,alt_n in (cached_entry .get ('alt_hosts')or ()):
+            cu_alt =_replace_url_origin (cached_entry ['m3u8_url'],alt_s ,alt_n )
+            if cu_alt not in c_urls :
+                c_urls .append (cu_alt )
+        for cu in c_urls :
+            try :
+                pl =fetch_abs_playlist (cu ,headers =cached_entry ['headers'],timeout =2.5 )
+                if pl .lstrip ().startswith ('#EXTM3U')and '#EXTINF:'in pl :
+                    if _is_drm_encrypted_playlist (pl ):
+                        raise RuntimeError ('ChinaDRM (SM4-CBC) 加密流暂不支持第三方解密')
+                    pl =_apply_catchup_endlist (pl ,start_ts ,end_ts ,time .time ())
+                    with ch .lock :
+                        proxied =bk_segment_playlist (ch ,cu ,pl ,time .monotonic (),alt_hosts =cached_entry ['alt_hosts'],headers_override =cached_entry ['headers'])
+                    return _prefix_bk_origin (proxied ,origin )
+            except Exception as e :
+                if _is_bk_copyright_error (str (e )):
+                    raise
+                continue
+        with _bk_catchup_lock :
+            _bk_catchup_cache .pop (cache_key ,None )
+    now_mono =time .monotonic ()
+    if first_req_ts is None :
+        first_req_ts =now_mono
+    elapsed =max (0 ,int (now_mono -first_req_ts ))
+    now_wall =int (time .time ())
+    playback_ts =min (int (start_ts )+elapsed ,max (int (start_ts ),now_wall -10 ))if elapsed >0 else int (start_ts )
+    fut_b =None 
+    if use_vod and is_completed and elapsed ==0 and _resolve_bk_point is _ORIG_RESOLVE_BK_POINT and bk_playurls is _ORIG_BK_PLAYURLS :
+        end_probe_early =max (int (start_ts )+10 ,int (end_ts )-15 )
+        b_box =[None ]
+        def _run_end_probe ():
+            time .sleep (0.15 )
+            try :
+                b_box [0 ]=_resolve_bk_point (ch ,end_probe_early ,validate_first =False ,deadline_sec =4.0 ,max_rounds =1 )
+            except Exception :
+                b_box [0 ]=None 
+        t_b =threading .Thread (target =_run_end_probe ,daemon =True )
+        t_b .start ()
+        fut_b =(t_b ,b_box )
+    res_a =_resolve_bk_point (ch ,playback_ts ,validate_first =True )
+    pref_a =urllib .parse .urlsplit (res_a ['m3u8_url'])[:2 ]
+    init_pref =pref_a if (pref_a [0 ]=='https'and pref_a [1 ])else None
+    if use_vod and elapsed ==0 :
+        entries_a =res_a ['entries']
+        first_a =entries_a [0 ]
+        m_a =_BK_SEQ_SEG_RE .match (first_a ['url'])
+        can_slot =(not m_a )and is_completed and len (entries_a )>=2 and (end_ts -start_ts )>=60
+        if m_a or can_slot :
+            end_probe_ts =max (int (start_ts )+10 ,int (end_ts )-15 )if is_completed else max (int (start_ts )+10 ,int (now_wall )-15 )
+            if fut_b is not None :
+                fut_b [0 ].join (timeout =2.5 )
+                res_b =fut_b [1 ][0 ]
+            elif is_completed or _resolve_bk_point is not _ORIG_RESOLVE_BK_POINT or bk_playurls is not _ORIG_BK_PLAYURLS :
+                try :
+                    res_b =_resolve_bk_point (ch ,end_probe_ts ,validate_first =False ,deadline_sec =3.0 )
+                except Exception :
+                    res_b =None
+            else :
+                res_b =None
+            if m_a :
+                start_seq =int (m_a .group (2 ))
+                prefix ,suffix =m_a .group (1 ),m_a .group (3 )
+                durs_a =[float (e ['dur'])for e in entries_a if e .get ('dur')and float (e ['dur'])>0 ]
+                raw_avg_a =(sum (durs_a )/len (durs_a ))if durs_a else 5.5
+                pdt_a =float (first_a ['pdt'])if first_a .get ('pdt')is not None else float (start_ts )
+                pdt_a_raw =first_a .get ('pdt_raw')
+                init_durs :dict [int ,float ]={}
+                for e in entries_a :
+                    em =_BK_SEQ_SEG_RE .match (e ['url'])
+                    if em and e .get ('dur')and float (e ['dur'])>0 :
+                        init_durs [int (em .group (2 ))]=float (e ['dur'])
+                avg_dur =max (1.5 ,min (10.0 ,raw_avg_a ))
+                est_end_seq :int |None =None
+                if res_b and res_b .get ('entries'):
+                    last_b =res_b ['entries'][-1 ]
+                    m_b =_BK_SEQ_SEG_RE .match (last_b ['url'])
+                    if m_b :
+                        seq_b =int (m_b .group (2 ))
+                        pdt_b =float (last_b ['pdt'])if last_b .get ('pdt')is not None else float (end_probe_ts )
+                        if seq_b >start_seq and pdt_b >pdt_a +1.0 :
+                            avg_dur =max (1.5 ,min (10.0 ,(pdt_b -pdt_a )/(seq_b -start_seq )))
+                            if is_completed :
+                                est_end_seq =int (round (seq_b +(float (end_ts )-pdt_b )/avg_dur ))
+                            else :
+                                est_end_seq =max (seq_b ,start_seq +max (1 ,int ((now_wall -15.0 -pdt_a )/avg_dur )))
+                if est_end_seq is None :
+                    target_end =float (end_ts )if is_completed else (now_wall -15.0 )
+                    est_end_seq =start_seq +max (1 ,int (round ((target_end -pdt_a )/avg_dur )))
+                end_seq =min (start_seq +3999 ,max (start_seq ,est_end_seq ))
+                if end_seq >start_seq :
+                    sess ={
+                    'mode':'seq',
+                    'sid':sid ,
+                    'slug':ch .slug ,
+                    'start_ts':int (start_ts ),
+                    'end_ts':int (end_ts ),
+                    'prefix':prefix ,
+                    'suffix':suffix ,
+                    'headers':dict (res_a ['headers']),
+                    'alt_hosts':res_a ['alt_hosts'],
+                    'preferred_origin':init_pref ,
+                    'token_ts':res_a ['mono_ts'],
+                    'start_seq':start_seq ,
+                    'end_seq':end_seq ,
+                    'start_pdt':pdt_a ,
+                    'start_pdt_raw':pdt_a_raw ,
+                    'avg_dur':avg_dur ,
+                    'init_durs':init_durs ,
+                    'seg_overrides':{},
+                    'is_event':not is_completed ,
+                    'lock':threading .Lock (),
+                    'last_access':time .monotonic (),
+                    }
+                    _store_bk_vod_session (sid ,sess )
+                    return _render_bk_vod_playlist (sess ,origin ,now_wall )
+            elif can_slot :
+                durs_a =sorted (float (e ['dur'])for e in entries_a if e .get ('dur')and float (e ['dur'])>0 )
+                raw_med =durs_a [len (durs_a )//2 ]if durs_a else 4.0
+                slot_dur =max (2.0 ,min (10.0 ,raw_med ))
+                total_slots =min (4000 ,max (1 ,int (round ((end_ts -start_ts )/slot_dur ))))
+                base_pdt =float (first_a ['pdt'])if first_a .get ('pdt')is not None else float (start_ts )
+                base_pdt_raw =first_a .get ('pdt_raw')
+                slot_urls :dict [int ,tuple [str ,dict ,tuple ,float ]]={}
+                slot_durs :dict [int ,float ]={}
+                for idx_r ,point in enumerate ([res_a ,res_b ]):
+                    if not point :
+                        continue
+                    for e_idx ,e in enumerate (point ['entries']):
+                        epdt =e .get ('pdt')
+                        slot_idx =int (round ((epdt -base_pdt )/slot_dur ))if epdt is not None else (e_idx if idx_r ==0 else -1 )
+                        if 0 <=slot_idx <total_slots :
+                            slot_urls [slot_idx ]=(e ['url'],dict (point ['headers']),point ['alt_hosts'],point ['mono_ts'])
+                            if e .get ('dur')and float (e ['dur'])>0 :
+                                slot_durs [slot_idx ]=float (e ['dur'])
+                sess ={
+                'mode':'slot',
+                'sid':sid ,
+                'slug':ch .slug ,
+                'start_ts':int (start_ts ),
+                'end_ts':int (end_ts ),
+                'slot_dur':slot_dur ,
+                'total_slots':total_slots ,
+                'base_pdt':base_pdt ,
+                'base_pdt_raw':base_pdt_raw ,
+                'slot_urls':slot_urls ,
+                'slot_durs':slot_durs ,
+                'preferred_origin':init_pref ,
+                'lock':threading .Lock (),
+                'last_access':time .monotonic (),
+                }
+                _store_bk_vod_session (sid ,sess )
+                return _render_bk_vod_playlist (sess ,origin ,now_wall )
+
+    save_mono =res_a ['mono_ts']
+    entry ={
+    'm3u8_url':res_a ['m3u8_url'],
+    'alt_hosts':res_a ['alt_hosts'],
+    'headers':dict (res_a ['headers']),
+    'first_req_ts':first_req_ts ,
+    'url_ts':save_mono ,
+    'expires_at':save_mono +BK_URL_TTL ,
+    }
+    with _bk_catchup_lock :
+        _bk_catchup_cache [cache_key ]=entry
+        _bk_catchup_cache .move_to_end (cache_key )
+        while len (_bk_catchup_cache )>BK_CATCHUP_CACHE_MAX :
+            _bk_catchup_cache .popitem (last =False )
+    pl =_apply_catchup_endlist (res_a ['playlist'],start_ts ,end_ts ,time .time ())
+    with ch .lock :
+        proxied =bk_segment_playlist (ch ,res_a ['m3u8_url'],pl ,save_mono ,alt_hosts =res_a ['alt_hosts'],headers_override =res_a ['headers'])
+    return _prefix_bk_origin (proxied ,origin )
+
+def fetch_bk_catchup_playlist (ch ,start_ts :int ,end_ts :int ,origin :str ='')->str :
+    global _active_catchup_count
+    inflight_key =(ch .slug ,int (start_ts ),int (end_ts ),origin )
+    with _bk_catchup_lock :
+        existing_slot =_bk_catchup_inflight .get (inflight_key )
+        if existing_slot is not None :
+            leader =False
+            slot =existing_slot
+        else :
+            leader =True
+            slot ={'event':threading .Event (),'result':None ,'error':None }
+            _bk_catchup_inflight [inflight_key ]=slot
+    if not leader :
+        slot ['event'].wait (timeout =18.0 )
+        if slot ['error']is not None :
+            raise slot ['error']
+        if slot ['result']is not None :
+            return slot ['result']
+    with _active_catchup_lock :
+        _active_catchup_count +=1
+    try :
+        res =_fetch_bk_catchup_playlist_impl (ch ,start_ts ,end_ts ,origin =origin )
+        slot ['result']=res
+        return res
+    except Exception as exc :
+        slot ['error']=exc
+        raise
+    finally :
+        with _active_catchup_lock :
+            _active_catchup_count =max (0 ,_active_catchup_count -1 )
+        with _bk_catchup_lock :
+            if _bk_catchup_inflight .get (inflight_key )is slot :
+                _bk_catchup_inflight .pop (inflight_key ,None )
+        slot ['event'].set ()
 DEFAULT_CHANNELS =[
 ('cctv1','CCTV-1 综合','2024078201','600001859','fhd'),
 ('cctv2','CCTV-2 财经','2024075401','600001800','fhd'),
@@ -2756,14 +3345,18 @@ TVG_IDS ={
 'shanxiws':'山西卫视','qhws':'青海卫视','xizangws':'西藏卫视','xjws':'新疆卫视',
 'gsws':'甘肃卫视','guoxue':'国学'
 }
-LOGO_BASE ='https://garysclub.sharewithyou.dpdns.org/logos/ysp-live-logos'
+LOGO_BASE = os.environ.get('YSP_LOGO_BASE', '').strip().rstrip('/')
+LOGOS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logos')
 UA ='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
-REFRESH_INTERVAL =5 
+REFRESH_INTERVAL =10 
+BK_REFRESH_INTERVAL =4 
 IDLE_TIMEOUT =120 
+BK_LOOP_IDLE_SEC =18 
 LINK_IDLE_TIMEOUT =15.0 
 WINDOW =300 
 MAX_SEGS =120 
 BK_URL_TTL =300 
+BK_LIVE_URL_TTL =45 
 BACKEND_CHANNELS ={
 'cctv1','cctv2','cctv3','cctv4','cctv5','cctv5p','cctv7','cctv8',
 'cctv9','cctv10','cctv11','cctv12','cctv13','cctv14','cctv15',
@@ -2773,14 +3366,16 @@ BACKEND_CHANNELS ={
 TRUE_4K_CHANNELS ={'cctv4k','cctv8k','cctv164k'}
 active_backend_channels =set (BACKEND_CHANNELS )
 TIMESHIFT_SUPPORTED ={
-"cctv1","cctv2","cctv3","cctv4","cctv5","cctv5p","cctv6","cctv7","cctv8","cctv9","cctv10","cctv13","cctv8k",
+"cctv1","cctv2","cctv3","cctv4","cctv5","cctv5p","cctv6","cctv7","cctv8","cctv9","cctv10",
+"cctv11","cctv12","cctv13","cctv14","cctv15","cctv16","cctv164k","cctv17","cctv4k","cctv8k",
+"cctvfyjc","cctvdyjc","cctvhjjc",
 "cgtn","cgtnfr","cgtnru","cgtnar","cgtnes","cgtndoc","cetv1","guoxue",
 "bjws","jsws","dfws","zjws","hnws","hbws","gdws","gxws",
 "hljws","hainanws","cqws","szws","scws","henanws","dnws",
 "gzws","jxws","lnws","ahws","hebws","sdws","tjws","jlws",
 "saxws","nxws","nmgws","ynws","shanxiws","qhws","xizangws","xjws","gsws"
 }
-def huashijie_m3u_lines (proto :str ,host :str ,group_filter =None )->list [str ]:
+def huashijie_m3u_lines (proto :str ,host :str ,group_filter =None ,overseas_only :bool =False )->list [str ]:
     if not _hsj or not _hsj .enabled ():
         return []
     try :
@@ -2791,14 +3386,18 @@ def huashijie_m3u_lines (proto :str ,host :str ,group_filter =None )->list [str 
     for grp in groups :
         gname =grp ['name']
         if group_filter and group_filter not in gname :
-            continue 
+            continue
+        if overseas_only and not _hsj .is_overseas_group (gname ):
+            continue
         for ch in grp ['channels']:
             if _hsj .is_dead (ch ['slug']):
-                continue 
+                continue
             cname =ch ['name']
             out .append (f'#EXTINF:-1 tvg-id="{ch ["slug"]}" tvg-name="{cname }" group-title="{gname}",{cname }')
             out .append (f'{proto }://{host }/{ch ["slug"]}.m3u8')
-    return out 
+    return out
+
+
 def get_channel_group (slug :str )->str :
     s =ALIAS_MAP .get (slug .lower (),slug .lower ())
     if s .startswith ("cctv")or s .startswith ("cgtn"):
@@ -2813,7 +3412,8 @@ def parse_catchup_time_val (val_str :str |None )->int |None :
     cst =datetime .timezone (datetime .timedelta (hours =8 ))
     if 'T'in val or ('-'in val and ':'in val ):
         try :
-            iso_val =val [:-1 ]+'+00:00'if val .upper ().endswith ('Z')else val 
+            norm_val =re .sub (r'(\d{2}:\d{2}(?::\d{2})?) (\d{2}:?\d{2})$',r'\1+\2',val )
+            iso_val =norm_val [:-1 ]+'+00:00'if norm_val .upper ().endswith ('Z')else norm_val 
             dt =datetime .datetime .fromisoformat (iso_val )
             if dt .tzinfo is None :
                 dt =dt .replace (tzinfo =cst )
@@ -2851,11 +3451,15 @@ def parse_catchup_query (query_str :str )->tuple [int ,int ]|None :
     start_ts =None 
     end_ts =None 
     if "playseek"in qs :
-        ps =qs ["playseek"][0 ]
-        if "-"in ps :
+        ps =re .sub (r'(\d{2}:\d{2}(?::\d{2})?) (\d{2}:?\d{2})',r'\1+\2',qs ["playseek"][0 ].strip ())
+        iso_pair =re .match (r'^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)-(.*)$',ps )
+        if iso_pair :
+            start_ts =parse_catchup_time_val (iso_pair .group (1 ))
+            end_ts =parse_catchup_time_val (iso_pair .group (2 ))if iso_pair .group (2 )else None 
+        elif "-"in ps :
             parts =ps .split ("-",1 )
             start_ts =parse_catchup_time_val (parts [0 ])
-            end_ts =parse_catchup_time_val (parts [1 ])
+            end_ts =parse_catchup_time_val (parts [1 ])if parts [1 ].strip ()else None 
         else :
             start_ts =parse_catchup_time_val (ps )
     if not start_ts and "start"in qs :
@@ -2871,8 +3475,12 @@ def parse_catchup_query (query_str :str )->tuple [int ,int ]|None :
     if not end_ts and "endtime"in qs :
         end_ts =parse_catchup_time_val (qs ["endtime"][0 ])
     if start_ts is not None :
+        if start_ts <0 or start_ts >now +60 :
+            return None 
         if end_ts is None or end_ts <=start_ts :
             end_ts =max (start_ts +60 ,min (start_ts +7200 ,now ))
+        elif end_ts >now :
+            end_ts =max (start_ts +60 ,now )
         return start_ts ,end_ts 
     return None 
 _inflight_refresh :dict [str ,threading .Event ]={}
@@ -2903,7 +3511,7 @@ def coalesce_refresh (slug :str ,refresh_fn ,timeout =None ):
     else :
         t .join ()
 class ApiFlowLimiter :
-    def __init__ (self ,min_interval_ms :int =700 ,jitter_ms :int =250 ):
+    def __init__ (self ,min_interval_ms :int =200 ,jitter_ms :int =80 ):
         self .min_interval =min_interval_ms /1000.0 
         self .jitter =jitter_ms /1000.0 
         self .lock =threading .Lock ()
@@ -2987,7 +3595,7 @@ class ChannelDirectory :
         for slug ,name ,sid ,pid ,defn in DEFAULT_CHANNELS :
             grp =get_channel_group (slug )
             tid =TVG_IDS .get (slug ,slug .upper ())
-            logo =f"{LOGO_BASE }/{slug }.png"
+            logo =f"{LOGO_BASE }/{slug }.png"if LOGO_BASE else f"/logos/{slug }.png"
             self .channels_meta [slug ]={
             'slug':slug ,'name':name ,'sid':sid ,'pid':pid ,'defn':defn ,
             'logo':logo ,'group':grp ,'tvg_id':tid 
@@ -3047,8 +3655,9 @@ class LiveTimeline:
         if started < self.published_request:
             latest = self.playlist
             if origin != self.origin:
-                for path in ('/proxy.ts?=', '/engine_proxy?url='):
+                for path in ('/proxy.ts?=', '/engine_proxy?url=', '/bk/'):
                     latest = latest.replace('\n' + self.origin + path, '\n' + origin + path)
+                    latest = latest.replace('URI="' + self.origin + path, 'URI="' + origin + path)
             return self.source, latest
 
         lines = [line.strip() for line in playlist.splitlines()]
@@ -3083,13 +3692,21 @@ class LiveTimeline:
         header = [f'{sequence_tag}{local_first}']
         if disc or disc_tag in playlist:
             header.append(f'{disc_tag}{disc}')
-        if insert_marker:
-            header.append(marker)
         lines[1:1] = header
+        if insert_marker:
+            seg_idx = next((i for i, s in enumerate(lines) if s.startswith(('#EXTINF:', '#EXT-X-PROGRAM-DATE-TIME:', '#EXT-X-BYTERANGE:', '#EXT-X-KEY:', '#EXT-X-MAP:')) or (s and not s.startswith('#'))), len(lines))
+            lines.insert(seg_idx, marker)
+        abs_lines = []
+        for s in lines:
+            if s.startswith('/bk/'):
+                s = origin + s
+            elif s.startswith('#EXT-X-') and 'URI="/bk/' in s:
+                s = s.replace('URI="/bk/', f'URI="{origin}/bk/')
+            abs_lines.append(s)
         self.source = source
         self.published_request = started
         self.origin = origin
-        self.playlist = '\n'.join(lines) + '\n'
+        self.playlist = '\n'.join(abs_lines) + '\n'
         return source, self.playlist
 
 
@@ -3105,17 +3722,20 @@ class Channel :
         self .thread =None 
         self .last_error =''
         self .last_ok =0.0 
-        self .mode ='jce'
+        self .mode ='bk'
         self .last_pdt =''
-        self .jce_m3u8_url =''
-        self .jce_url_soft_expire =0.0 
-        self .jce_url_hard_expire =0.0 
         self .active_sockets :set =set ()
         self .had_client =False 
         self .last_client_left_at =0.0 
         self .bk_urls =[]
+        self .bk_headers ={}
+        self .bk_segments =collections .OrderedDict ()
         self .bk_urls_time =0.0 
+        self .bk_active_url =''
+        self .bk_origin_rewrite =None 
         self .bk_playlist =''
+        self .bk_window =[]
+        self .bk_window_seq =None
         self ._starting =False 
         self .last_built_playlist =''
         self .last_built_time =0.0 
@@ -3150,84 +3770,6 @@ class Channel :
                 self .last_client_left_at =time .monotonic ()
             return (time .monotonic ()-self .last_client_left_at )<grace_sec
 
-def seg_key (url ,pdt ):
-    if pdt :
-        return 'pdt:'+pdt 
-    p =urllib .parse .urlsplit (url )
-    return p .scheme +'://'+p .netloc +p .path 
-
-def _parse_jce_playlist_segments (text :str ,base_url :str )->list :
-    segs ,dur ,pdt =([],6.0 ,'')
-    for line in text .splitlines ():
-        line =line .strip ()
-        if line .startswith ('#EXTINF:'):
-            try :
-                dur =float (line [len ('#EXTINF:'):].split (',')[0 ])
-            except ValueError :
-                dur =6.0 
-        elif line .startswith ('#EXT-X-PROGRAM-DATE-TIME:'):
-            pdt =line [len ('#EXT-X-PROGRAM-DATE-TIME:'):]
-        elif line and (not line .startswith ('#')):
-            segs .append ((dur ,pdt ,urllib .parse .urljoin (base_url ,line )))
-            pdt =''
-    return segs
-
-def jce_fetch (ch ,is_foreground :bool =False ):
-    headers =_jce_playlist_headers ()
-    cancel_check =(lambda :not ch .has_live_client ())if is_foreground else None
-    for attempt in range (2 ):
-        now_f =time .time ()
-        with ch .lock :
-            cached_url =ch .jce_m3u8_url
-            soft_exp =ch .jce_url_soft_expire
-            hard_exp =ch .jce_url_hard_expire
-        can_reuse =bool (cached_url )and (
-            now_f <soft_exp
-            or (now_f <hard_exp and (not is_foreground )and global_jce_gate .cooldown_remaining ()>0.0 )
-        )
-        if can_reuse and attempt ==0 :
-            m3u8_url =cached_url
-            used_cached =True
-        else :
-            now_i =int (now_f )
-            m3u8_url =jce_timeshift_url (
-                ch .pid ,ch .sid ,
-                now_i -JCE_LIVE_PAST_SEC ,now_i +JCE_LIVE_FUTURE_SEC ,
-                ch .defn ,is_foreground =is_foreground ,cancel_check =cancel_check ,
-            )
-            with ch .lock :
-                ch .jce_m3u8_url =m3u8_url
-                ch .jce_url_soft_expire =now_f +JCE_LIVE_SOFT_TTL_SEC
-                ch .jce_url_hard_expire =now_f +JCE_LIVE_HARD_TTL_SEC
-            used_cached =False
-        last_err =None
-        for cand in _jce_playback_candidates (m3u8_url ):
-            try :
-                req =urllib .request .Request (cand ,headers =headers )
-                with urllib .request .urlopen (req ,timeout =6 )as r :
-                    text =r .read ().decode ('utf-8','replace')
-                    final_url =r .geturl ()or cand
-                segs =_parse_jce_playlist_segments (text ,final_url )
-                if not segs :
-                    last_err =RuntimeError ('empty playlist')
-                    continue
-                if cand !=m3u8_url :
-                    with ch .lock :
-                        if ch .jce_m3u8_url ==m3u8_url :
-                            ch .jce_m3u8_url =cand
-                return segs
-            except Exception as e :
-                last_err =e
-        if used_cached :
-            with ch .lock :
-                if ch .jce_m3u8_url ==cached_url :
-                    ch .jce_m3u8_url =''
-                    ch .jce_url_soft_expire =0.0
-                    ch .jce_url_hard_expire =0.0
-            continue
-        if last_err :
-            raise last_err
-    raise RuntimeError ('jce playlist fetch failed')
 def defn_label (defn ):
     d =(defn or '').strip ().lower ()
     if d =='fhd':
@@ -3235,137 +3777,411 @@ def defn_label (defn ):
     if d =='shd':
         return '720p'
     return defn or '1080p'
-def jce_refresh (ch ,is_foreground :bool =False ):
-    segs =jce_fetch (ch ,is_foreground =is_foreground )
-    with ch .lock :
-        added =0 
-        is_init =not ch .order 
-        if is_init :
-            for _ ,pdt ,url in segs :
-                k =seg_key (url ,pdt )
-                if k not in ch .seen_keys :
-                    ch .seen_keys .append (k )
-            init_segs =segs [-25 :]if len (segs )>25 else segs 
-            for dur ,pdt ,url in init_segs :
-                key =seg_key (url ,pdt )
-                ch .seq +=1 
-                ch .segments [key ]=[ch .seq ,dur ,pdt ,url ]
-                ch .order .append (key )
-                added +=1 
-                if pdt :
-                    ch .last_pdt =pdt 
+
+def _bk_stable_segment_id (target_url :str )->str |None :
+    try :
+        path =urllib .parse .urlsplit (target_url ).path
+    except ValueError :
+        return None
+    m =re .search (r'/([^/?#]+-\d+\.ts)$',path ,re .IGNORECASE )
+    return m .group (1 )if m else None
+def bk_segment_playlist (ch ,playlist_url :str ,playlist :str ,now :float ,alt_hosts :tuple =(),headers_override :dict |None =None ,stable_keys :bool =False )->str :
+    origin =urllib .parse .urlsplit (playlist_url )[:2 ]
+    hdrs =dict (headers_override if headers_override is not None else (ch .bk_headers or {}))
+    def _build_alts (target_url :str )->tuple :
+        if not alt_hosts :
+            return ()
+        tp =urllib .parse .urlsplit (target_url )
+        if tp [:2 ]!=origin :
+            return ()
+        alts =[]
+        for alt_scheme ,alt_netloc in alt_hosts :
+            if (alt_scheme ,alt_netloc )!=origin :
+                alts .append (urllib .parse .urlunsplit ((alt_scheme ,alt_netloc ,tp .path ,tp .query ,'')))
+            if len (alts )>=2 :
+                break 
+        return tuple (alts )
+    def _register (target_url :str )->str :
+        if not _is_valid_bk_url (target_url ):
+            return target_url 
+        seg_hdrs =hdrs if (target_url .startswith ('https://')and urllib .parse .urlsplit (target_url )[:2 ]==origin )else {}
+        stable_id =_bk_stable_segment_id (target_url )if stable_keys else None
+        if stable_id :
+            key =hashlib .sha256 (json .dumps ([ch .slug ,stable_id ,sorted (seg_hdrs .keys ())],sort_keys =True ).encode ('utf-8')).hexdigest ()
         else :
-            for dur ,pdt ,url in segs :
-                if pdt and ch .last_pdt and pdt <=ch .last_pdt :
-                    continue 
-                key =seg_key (url ,pdt )
-                if key in ch .segments :
-                    ch .segments [key ][3 ]=url 
-                    continue 
-                if key in ch .seen_keys :
-                    continue 
-                ch .seen_keys .append (key )
-                ch .seq +=1 
-                ch .segments [key ]=[ch .seq ,dur ,pdt ,url ]
-                ch .order .append (key )
-                if pdt :
-                    ch .last_pdt =pdt 
-                added +=1 
-        while len (ch .order )>MAX_SEGS :
-            ch .segments .pop (ch .order .popleft (),None )
-        ch .last_error =''
-    if is_init and added :
-        log (f'[{ch .slug }] {defn_label (ch .defn )} 备用流缓冲就绪 ({len (ch .segments )} 片)')
-    return True 
-def bk_refresh (ch ):
-    global_flow_limiter .wait_slot ()
+            key =hashlib .sha256 (json .dumps ([target_url ,seg_hdrs ],sort_keys =True ).encode ('utf-8')).hexdigest ()
+        ch .bk_segments [key ]=(target_url ,seg_hdrs ,now +IDLE_TIMEOUT ,_build_alts (target_url ))
+        ch .bk_segments .move_to_end (key )
+        while len (ch .bk_segments )>MAX_SEGS *2 :
+            ch .bk_segments .popitem (last =False )
+        return f'/bk/{ch .slug }/{key }.ts'
+    out =[]
+    for line in playlist .splitlines ():
+        stripped =line .strip ()
+        if stripped .startswith (('#EXT-X-KEY:','#EXT-X-MAP:'))and 'URI="'in line :
+            line =re .sub (r'([:,]URI=")([^"]+)(")',lambda m :m [1 ]+_register (m [2 ])+m [3 ],line )
+            out .append (line )
+        elif stripped .startswith (('http://','https://'))and _is_valid_bk_url (stripped ):
+            out .append (_register (stripped ))
+        else :
+            out .append (line )
+    return '\n'.join (out )+('\n'if playlist .endswith ('\n')else '')
+def _bk_retry_after_long (exc :urllib .error .HTTPError )->bool :
+    ra =exc .headers .get ('Retry-After','')if exc .headers else ''
+    return ra .isdigit ()and int (ra )>5
+def _bk_first_segment_url (playlist :str )->str |None :
+    for line in playlist .splitlines ():
+        s =line .strip ()
+        if s and not s .startswith ('#'):
+            return s 
+    return None 
+def _bk_all_segment_urls (playlist :str )->list [str ]:
+    return [line .strip ()for line in playlist .splitlines ()if line .strip ()and not line .strip ().startswith ('#')]
+def _bk_merge_live_window (ch ,proxied :str )->str :
+    lines =proxied .splitlines ()
+    seq_val =None
+    for ln in lines :
+        s =ln .strip ()
+        if s .startswith ('#EXT-X-MEDIA-SEQUENCE:'):
+            raw =s .split (':',1 )[1 ].strip ()
+            if raw .isdigit ():
+                seq_val =int (raw )
+            break
+    parsed_segs =[]
+    cur_tags =[]
+    cur_dur =5.0
+    cur_pdt =''
+    for ln in lines :
+        s =ln .strip ()
+        if not s :
+            continue
+        if s .startswith ('#EXT-X-PROGRAM-DATE-TIME:'):
+            cur_pdt =s .split (':',1 )[1 ].strip ()
+            cur_tags .append (s )
+        elif s .startswith ('#EXTINF:'):
+            try :
+                cur_dur =float (s [8 :].split (',',1 )[0 ].strip ())
+            except ValueError :
+                cur_dur =5.0
+            cur_tags .append (s )
+        elif s .startswith (('#EXT-X-DISCONTINUITY','#EXT-X-KEY:','#EXT-X-MAP:','#EXT-X-BYTERANGE:')):
+            cur_tags .append (s )
+        elif not s .startswith ('#'):
+            cur_tags .append (s )
+            parsed_segs .append ((s ,cur_dur ,cur_pdt ,cur_tags ))
+            cur_tags =[]
+            cur_dur =5.0
+            cur_pdt =''
+    if not parsed_segs :
+        return proxied
+    if len (parsed_segs )==1 and seq_val is None and not ch .bk_window :
+        return proxied
+    if not ch .bk_window :
+        for idx ,(seg_uri ,dur ,pdt ,seg_lines )in enumerate (parsed_segs ):
+            s_num =(seq_val +idx )if seq_val is not None else idx
+            ch .bk_window .append ((seg_uri ,s_num ,dur ,pdt ,seg_lines ))
+        ch .bk_window_seq =ch .bk_window [0 ][1 ]
+        return proxied
+    last_seq =ch .bk_window [-1 ][1 ]
+    first_seq =ch .bk_window [0 ][1 ]
+    if seq_val is not None and (seq_val +len (parsed_segs )<=first_seq or seq_val -last_seq >30 ):
+        ch .bk_window .clear ()
+        for idx ,(seg_uri ,dur ,pdt ,seg_lines )in enumerate (parsed_segs ):
+            ch .bk_window .append ((seg_uri ,seq_val +idx ,dur ,pdt ,seg_lines ))
+        ch .bk_window_seq =ch .bk_window [0 ][1 ]
+        return proxied
+    existing_uris ={item [0 ]for item in ch .bk_window }
+    existing_pdts ={item [3 ]for item in ch .bk_window if item [3 ]}
+    updated_map ={seg_uri :(dur ,pdt ,seg_lines )for seg_uri ,dur ,pdt ,seg_lines in parsed_segs }
+    for idx ,item in enumerate (ch .bk_window ):
+        if item [0 ]in updated_map :
+            nd ,npdt ,nlines =updated_map [item [0 ]]
+            ch .bk_window [idx ]=(item [0 ],item [1 ],nd ,npdt ,nlines )
+    added =False
+    for idx ,(seg_uri ,dur ,pdt ,seg_lines )in enumerate (parsed_segs ):
+        s_num =(seq_val +idx )if seq_val is not None else (ch .bk_window [-1 ][1 ]+1 )
+        if seg_uri in existing_uris :
+            continue
+        if pdt and pdt in existing_pdts :
+            continue
+        if seq_val is not None and s_num <=last_seq :
+            continue
+        ch .bk_window .append ((seg_uri ,s_num ,dur ,pdt ,seg_lines ))
+        existing_uris .add (seg_uri )
+        if pdt :
+            existing_pdts .add (pdt )
+        added =True
+    max_win =max (12 ,len (parsed_segs ))
+    if len (ch .bk_window )>max_win :
+        ch .bk_window =ch .bk_window [-max_win :]
+    if not added and len (ch .bk_window )==len (parsed_segs )and ch .bk_window [0 ][1 ]==seq_val :
+        return proxied
+    target =max (6 ,max ((int (item [2 ]+0.5 )for item in ch .bk_window )))
+    out =['#EXTM3U','#EXT-X-VERSION:3',f'#EXT-X-TARGETDURATION:{target }',f'#EXT-X-MEDIA-SEQUENCE:{ch .bk_window [0 ][1 ]}']
+    for _uri ,_snum ,_dur ,_pdt ,seg_lines in ch .bk_window :
+        out .extend (seg_lines )
+    return '\n'.join (out )+'\n'
+def _bk_validate_first_segment (seg_url :str ,playlist_url :str ,headers :dict |None ,alt_hosts :tuple =(),lightweight :bool =False )->tuple [bool ,str |tuple [str ,str ]]:
+    origin =urllib .parse .urlsplit (playlist_url )[:2 ]
+    seg_hdrs =dict (headers )if (headers and seg_url .startswith ('https://')and urllib .parse .urlsplit (seg_url )[:2 ]==origin )else {}
+    targets =[(seg_url ,seg_hdrs )]
+    alt_penalized =False 
+    if alt_hosts :
+        sp =urllib .parse .urlsplit (seg_url )
+        if sp [:2 ]==origin :
+            alt_scheme ,alt_netloc =alt_hosts [0 ]
+            if (alt_scheme ,alt_netloc )!=origin :
+                alt_penalized =_bk_is_host_penalized ((alt_scheme ,alt_netloc ))
+                alt_seg_url =urllib .parse .urlunsplit ((alt_scheme ,alt_netloc ,sp .path ,sp .query ,''))
+                if 'playback-cdn'in alt_netloc .lower ()and seg_hdrs :
+                    targets .append ((alt_seg_url ,seg_hdrs ))
+                    if not alt_penalized :
+                        targets .append ((alt_seg_url ,seg_hdrs ))
+                else :
+                    targets .append ((alt_seg_url ,{}))
+                    if seg_hdrs and not alt_penalized :
+                        targets .append ((alt_seg_url ,seg_hdrs ))
+    targets .append ((seg_url ,seg_hdrs ))
+    targets =targets [:(2 if alt_penalized else (3 if alt_hosts else 2 ))]
+    last_err ='segment validation failed'
+    real_up =(_bk_http_open is _ORIG_BK_HTTP_OPEN and bk_playurls is _ORIG_BK_PLAYURLS and urllib .request .urlopen is _ORIG_URLOPEN )
+    for att ,(probe_url ,probe_hdrs )in enumerate (targets ):
+        try :
+            if lightweight :
+                probe_range ='bytes=0-32767'if real_up else None 
+                status ,hdrs ,_final ,data =_bk_http_open (probe_url ,probe_hdrs ,'*/*','GET',timeout =(4.0 if (att ==0 and not alt_hosts )else 2.8 ),range_header =probe_range ,probe_bytes =32768 )
+            else :
+                status ,hdrs ,_final ,data =_bk_http_open (probe_url ,probe_hdrs ,'*/*','GET',timeout =(2.8 if (att ==0 and alt_hosts )else 3.5 ))
+            ctype =(hdrs .get ('Content-Type')or '').lower ()
+            min_ts_len =(16384 if lightweight else 32768 )if real_up else 1 
+            if status in (200 ,206 )and data and len (data )>=min_ts_len and not ctype .startswith ('text/html')and (not seg_url .lower ().split ('?',1 )[0 ].endswith ('.ts')or data [0 ]==0x47 ):
+                _bk_clear_host_slow (probe_url )
+                if not lightweight :
+                    out_h ={'Content-Type':hdrs .get ('Content-Type','video/mp2t'),'Content-Length':str (len (data ))}
+                    global_ts_cache .set (probe_url ,data ,out_h )
+                    if probe_url !=seg_url :
+                        global_ts_cache .set (seg_url ,data ,out_h )
+                return True ,urllib .parse .urlsplit (probe_url )[:2 ]
+            if real_up and data and len (data )<min_ts_len :
+                _bk_mark_host_slow (probe_url )
+            last_err =f'invalid segment status={status } ctype={ctype } len={len (data )}'
+        except urllib .error .HTTPError as e :
+            last_err =f'HTTPError: HTTP {e .code }'
+            long_ra =_bk_retry_after_long (e )
+            e .close ()
+            if e .code not in (403 ,429 ,500 ,502 ,503 ,504 )or long_ra :
+                return False ,last_err 
+        except http .client .IncompleteRead as e :
+            if lightweight and e .partial and len (e .partial )>=16384 and (not seg_url .lower ().split ('?',1 )[0 ].endswith ('.ts')or e .partial [0 ]==0x47 ):
+                _bk_clear_host_slow (probe_url )
+                return True ,urllib .parse .urlsplit (probe_url )[:2 ]
+            _bk_mark_host_slow (probe_url )
+            last_err =f'IncompleteRead: {e }'
+        except (http .client .HTTPException ,OSError )as e :
+            _bk_mark_host_slow (probe_url )
+            last_err =f'{type (e ).__name__ }: {e }'
+        if att <len (targets )-1 :
+            time .sleep (0.15 )
+    return False ,last_err 
+def _bk_alt_hosts (urls :list [str ],chosen_url :str )->tuple :
+    cp =urllib .parse .urlsplit (chosen_url )
+    c_prefix =cp .path .strip ('/').split ('/',1 )[0 ]
+    alts =[]
+    for other in urls :
+        op =urllib .parse .urlsplit (other )
+        if op .scheme =='https'and op .netloc and op [:2 ]!=cp [:2 ]:
+            o_prefix =op .path .strip ('/').split ('/',1 )[0 ]
+            if o_prefix ==c_prefix and (op .scheme ,op .netloc )not in alts :
+                alts .append ((op .scheme ,op .netloc ))
+    return tuple (alts )
+_bk_near_live_until =0.0 
+_device_transport_fails =0 
+_device_transport_cooldown_until =0.0 
+_latest_live_slug =''
+_last_catchup_at =0.0 
+_active_fg_refreshes =0 
+_active_fg_lock =threading .Lock ()
+def bk_refresh (ch ,is_foreground :bool =True ,force_timeshift_live :bool =False ):
+    global _bk_near_live_until 
     now =time .time ()
-    if now -ch .bk_urls_time >BK_URL_TTL or not ch .bk_urls :
-        ch .bk_urls =bk_playurls (ch .sid ,ch .pid ,ch .defn )
+    freshly_fetched =False 
+    was_ts =bool (getattr (ch ,'bk_timeshift_live',False ))and bk_playurls is _ORIG_BK_PLAYURLS 
+    if force_timeshift_live or (was_ts and (not is_foreground )and (now -ch .bk_urls_time >=12.0 )):
+        used_timeshift =True 
+        ch .bk_urls ,ch .bk_headers =_unpack_bk_playurls (bk_playurls (ch .sid ,ch .pid ,ch .defn ,wait_limit =False ,playbacktime =max (1 ,int (now )-20 )))
         ch .bk_urls_time =now 
-        log (f'[{ch .slug }] bkliveinfo 备用通道就绪 ({len (ch .bk_urls )} 地址)',min_interval =60.0 )
+        ch .bk_origin_rewrite =None 
+        freshly_fetched =True 
+    elif was_ts and (not is_foreground )and ch .bk_urls :
+        used_timeshift =True 
+    elif now -ch .bk_urls_time >BK_LIVE_URL_TTL or not ch .bk_urls :
+        used_timeshift =False 
+        ch .bk_urls ,ch .bk_headers =_unpack_bk_playurls (bk_playurls (ch .sid ,ch .pid ,ch .defn ))
+        ch .bk_urls_time =now 
+        ch .bk_origin_rewrite =None 
+        freshly_fetched =True 
+        log (f'[{ch .slug }] BK 1080p 通道就绪 ({len (ch .bk_urls )} 地址)',min_interval =60.0 )
+    else :
+        used_timeshift =was_ts 
     last_err =''
-    for attempt in range (2 ):
-        for u in list (ch .bk_urls ):
+    retryable =False 
+    dev_transport_ok =not isinstance (resolver ,Resolver )or time .monotonic ()>=_device_transport_cooldown_until 
+    has_dev_fallback =(not force_timeshift_live )and dev_transport_ok and (ch .slug in active_backend_channels and resolver_ready ()and resolver is not None and not resolver .is_channel_in_cooldown (ch .slug ))
+    max_rounds =3 if force_timeshift_live else ((2 if has_dev_fallback else 6 )if is_foreground else 2 )
+    deadline =time .monotonic ()+(10.5 if force_timeshift_live else ((3.0 if has_dev_fallback else 12.5 )if is_foreground else 6.0 ))
+    for round_idx in range (max_rounds ):
+        if round_idx >0 :
+            if not retryable or time .monotonic ()>=deadline :
+                break 
             try :
-                pl =fetch_abs_playlist (u )
-                if '#EXTM3U'not in pl :
-                    continue 
-                with ch .lock :
-                    ch .bk_playlist =pl 
-                    ch .last_error =''
-                return True 
-            except urllib .error .HTTPError as e :
-                last_err ='HTTPError: HTTP %s'%e .code 
-                continue 
-            except Exception as e :
-                last_err ='%s: %s'%(type (e ).__name__ ,e )
-        if attempt ==0 :
-            log (f'[{ch.slug}] BK 播放列表拉取失败: {last_err}，刷新备用地址后重试', min_interval=10.0)
-            try :
-                refreshed_urls =bk_playurls (ch .sid ,ch .pid ,ch .defn )
-                if refreshed_urls:
-                    ch .bk_urls =refreshed_urls
-                    ch .bk_urls_time =time .time ()
-                    log (f'[{ch.slug}] BK 备用地址已更新 ({len(refreshed_urls)} 地址)', min_interval=10.0)
-                else:
-                    last_err =last_err + '; refreshed URL list is empty'
-            except Exception as refresh_error:
-                last_err =last_err + '; URL refresh: %s: %s' % (type(refresh_error).__name__, refresh_error)
+                use_ts =force_timeshift_live or used_timeshift or (bk_playurls is _ORIG_BK_PLAYURLS and ((round_idx >=1 and '403'in last_err )or (round_idx >=2 and any ((t in last_err for t in ('TimeoutError','IncompleteRead','timed out'))))))
+                req_pt =max (1 ,int (time .time ())-20 )if use_ts else 0 
+                ch .bk_urls ,ch .bk_headers =_unpack_bk_playurls (bk_playurls (ch .sid ,ch .pid ,ch .defn ,wait_limit =False ,playbacktime =req_pt ))
+                used_timeshift =bool (use_ts )
+                ch .bk_urls_time =time .time ()
+                ch .bk_origin_rewrite =None 
+                freshly_fetched =True 
+                log (f'[{ch .slug }] {defn_label (ch .defn )} 轮换 BK 线路重拉 ({len (ch .bk_urls )} 地址)',min_interval =10.0 )
+            except Exception as exc :
+                last_err ='%s: %s'%(type (exc ).__name__ ,exc )
+                break 
+        retryable =False 
+        skip_round =False 
+        urls_list =_prefer_bk_playback_urls (list (ch .bk_urls ))
+        for u in urls_list :
+            if skip_round or (time .monotonic ()>=deadline and last_err ):
+                break 
+            alt_hosts =_bk_alt_hosts (urls_list ,u )
+            for inner_try in range (2 ):
+                try :
+                    pl =fetch_abs_playlist (u ,headers =ch .bk_headers ,timeout =2.2 if used_timeshift else (1.8 if round_idx <max_rounds -1 else 2.5 ))
+                    if not pl .lstrip ().startswith ('#EXTM3U')or '#EXTINF:'not in pl :
+                        last_err ='invalid bk playlist'
+                        break 
+                    need_probe =(not ch .bk_playlist )or (u !=getattr (ch ,'bk_active_url',''))
+                    chosen_u =u
+                    next_rewrite =getattr (ch ,'bk_origin_rewrite',None )
+                    if need_probe :
+                        next_rewrite =None 
+                        seg_urls =_bk_all_segment_urls (pl )
+                        first_seg =seg_urls [0 ]if seg_urls else None
+                        if first_seg and _is_valid_bk_url (first_seg ):
+                            use_light =bool (ch .bk_playlist )or used_timeshift or (bk_playurls is _ORIG_BK_PLAYURLS and _bk_http_open is _ORIG_BK_HTTP_OPEN and urllib .request .urlopen is _ORIG_URLOPEN )
+                            if use_light :
+                                ok_seg ,seg_err =_bk_validate_first_segment (first_seg ,u ,ch .bk_headers ,alt_hosts =alt_hosts ,lightweight =True )
+                            else :
+                                ok_seg ,seg_err =_bk_validate_first_segment (first_seg ,u ,ch .bk_headers ,alt_hosts =alt_hosts )
+                            if not ok_seg and len (seg_urls )>=2 and 'HTTP 403'in str (seg_err ):
+                                last_seg =seg_urls [-1 ]
+                                if _is_valid_bk_url (last_seg ):
+                                    if use_light :
+                                        ok_seg ,seg_err =_bk_validate_first_segment (last_seg ,u ,ch .bk_headers ,alt_hosts =alt_hosts ,lightweight =True )
+                                    else :
+                                        ok_seg ,seg_err =_bk_validate_first_segment (last_seg ,u ,ch .bk_headers ,alt_hosts =alt_hosts )
+                            if not ok_seg :
+                                last_err =seg_err or 'bk first segment invalid'
+                                retryable =True 
+                                break 
+                            if isinstance (seg_err ,tuple )and len (seg_err )==2 :
+                                u_parts =urllib .parse .urlsplit (u )[:2 ]
+                                if seg_err !=u_parts :
+                                    chosen_u =_replace_url_origin (u ,seg_err [0 ],seg_err [1 ])
+                                    next_rewrite =(f'{u_parts [0 ]}://{u_parts [1 ]}',f'{seg_err [0 ]}://{seg_err [1 ]}')
+                                    pl =pl .replace (next_rewrite [0 ],next_rewrite [1 ])
+                                    alt_hosts =_bk_alt_hosts (urls_list ,chosen_u )
+                    elif next_rewrite and len (next_rewrite )==2 and next_rewrite [0 ]in pl :
+                        pl =pl .replace (next_rewrite [0 ],next_rewrite [1 ])
+                    with ch .lock :
+                        ch .mode ='bk'
+                        proxied =bk_segment_playlist (ch ,chosen_u ,pl ,time .monotonic (),alt_hosts =alt_hosts ,stable_keys =True )
+                        merged =_bk_merge_live_window (ch ,proxied )
+                        ch .bk_active_url =chosen_u 
+                        ch .bk_origin_rewrite =next_rewrite 
+                        ch .bk_timeshift_live =bool (used_timeshift )
+                        ch .bk_urls =[chosen_u ]+[x for x in ch .bk_urls if x !=chosen_u ]
+                        if used_timeshift and bk_playurls is _ORIG_BK_PLAYURLS :
+                            _bk_near_live_until =time .monotonic ()+300.0 
+                        ch .bk_playlist =merged 
+                        ch .last_error =''
+                    return True 
+                except urllib .error .HTTPError as e :
+                    last_err ='HTTPError: HTTP %s'%e .code 
+                    long_ra =_bk_retry_after_long (e )
+                    e .close ()
+                    can_retry =e .code in (403 ,429 ,500 ,502 ,503 ,504 )and not long_ra 
+                    if can_retry :
+                        retryable =True 
+                    if can_retry and inner_try ==0 and not alt_hosts and time .monotonic ()<deadline :
+                        time .sleep (0.2 )
+                        continue 
+                    break 
+                except (http .client .IncompleteRead ,TimeoutError ,socket .timeout )as e :
+                    _bk_mark_host_slow (u )
+                    last_err ='%s: %s'%(type (e ).__name__ ,e )
+                    retryable =True 
+                    if u ==urls_list [-1 ]:
+                        skip_round =True 
+                    break 
+                except (http .client .HTTPException ,OSError )as e :
+                    _bk_mark_host_slow (u )
+                    last_err ='%s: %s'%(type (e ).__name__ ,e )
+                    retryable =True 
+                    if inner_try ==0 and time .monotonic ()<deadline :
+                        time .sleep (0.2 )
+                        continue 
+                    break 
+                except Exception as e :
+                    last_err ='%s: %s'%(type (e ).__name__ ,e )
+                    break 
+        if round_idx ==0 and not freshly_fetched :
+            retryable =True 
     ch .bk_urls =[]
+    ch .bk_headers ={}
+    ch .bk_active_url =''
+    ch .bk_origin_rewrite =None 
+    ch .bk_timeshift_live =False 
     ch .bk_urls_time =0 
-    log (f'[{ch.slug}] BK 连续拉取失败: {last_err[:160]}', min_interval=10.0)
     raise RuntimeError (last_err [:120 ]or 'bk playlist failed')
-def refresh_once (ch ,is_foreground :bool =False ):
-    # 两条线路双向兜底：JCE 任意普通异常都尝试 BK；BK 不可用时再尝试 JCE。
-    # 这避免只识别 DeadHostError，导致限流/403/超时等情况下明明有可用备用源却黑屏。
-    if ch.mode == 'bk':
-        try:
-            ok = bk_refresh(ch)
-        except JceClientDisconnected:
-            return False
-        except Exception as bk_error:
-            try:
-                ok = jce_refresh(ch, is_foreground=is_foreground)
-                if ok:
-                    ch.mode = 'jce'
-                    log(f'[{ch.slug}] BK 暂不可用，已回退 JCE 线路', min_interval=15.0)
-            except JceClientDisconnected:
-                return False
-            except Exception as jce_error:
-                ch.last_error = ('BK: %s; JCE: %s' % (bk_error, jce_error))[:120]
-                log(f'[{ch.slug}] BK/JCE 双线路刷新失败: {ch.last_error}', min_interval=15.0)
-                return False
-    else:
-        try:
-            ok = jce_refresh(ch, is_foreground=is_foreground)
-        except JceClientDisconnected:
-            return False
-        except Exception as jce_error:
-            ch.mode = 'bk'
-            log(f'[{ch.slug}] JCE 异常/限流，自动切换 bkliveinfo: {type(jce_error).__name__}: {jce_error}', min_interval=10.0)
-            try:
-                ok = bk_refresh(ch)
-            except Exception as bk_error:
-                ch.last_error = ('JCE: %s; BK: %s' % (jce_error, bk_error))[:120]
-                log(f'[{ch.slug}] JCE/BK 双线路刷新失败: {ch.last_error}', min_interval=15.0)
-                return False
-    if ok:
-        ch.last_error = ''
-        ch.last_ok = time.time()
-    return bool(ok)
+_ORIG_BK_REFRESH =bk_refresh 
+def refresh_once (ch ,is_foreground :bool =True ):
+    global _active_fg_refreshes 
+    if is_foreground :
+        with _active_fg_lock :
+            _active_fg_refreshes +=1 
+    try :
+        ok =bk_refresh (ch )if is_foreground else bk_refresh (ch ,is_foreground =False )
+        if ok :
+            ch .last_ok =time .time ()
+        return ok 
+    except Exception as e :
+        ch .last_error =('%s: %s'%(type (e ).__name__ ,e ))[:120 ]
+        log (f'[{ch .slug }] {defn_label (ch .defn )} 刷新异常: {ch .last_error }',min_interval =15.0 )
+        return False 
+    finally :
+        if is_foreground :
+            with _active_fg_lock :
+                _active_fg_refreshes =max (0 ,_active_fg_refreshes -1 )
 def refresh_loop (ch ):
     log (f'[{ch .slug }] {defn_label (ch .defn )} 后台拉取启动 [{ch .mode }]',min_interval =10.0 )
     fails =0 
-    if time .time ()-ch .last_ok <REFRESH_INTERVAL :
+    step =BK_REFRESH_INTERVAL if ch .mode =='bk'else REFRESH_INTERVAL
+    if time .time ()-ch .last_ok <step :
         build_playlist (ch ,holdback =True )
-        time .sleep (REFRESH_INTERVAL )
-    while time .time ()-ch .last_access <IDLE_TIMEOUT :
+        time .sleep (step )
+    while time .time ()-ch .last_access <(BK_LOOP_IDLE_SEC if (not _latest_live_slug or ch .slug ==_latest_live_slug )else 6.0 ):
+        if _active_catchup_count >0 or _active_fg_refreshes >0 or (time .monotonic ()-_last_catchup_at <12.0 ):
+            time .sleep (1.0 )
+            continue 
+        if ch .slug in active_backend_channels and resolver is not None and ch .timeline .source =='device':
+            if not resolver .is_channel_in_cooldown (ch .slug ):
+                time .sleep (step )
+                continue 
         ok =refresh_once (ch ,is_foreground =False )
         if ok :
             build_playlist (ch ,holdback =True )
         fails =0 if ok else fails +1 
-        time .sleep (REFRESH_INTERVAL if fails <3 else 30 )
+        step =BK_REFRESH_INTERVAL if ch .mode =='bk'else REFRESH_INTERVAL
+        time .sleep (step if fails <3 else 15 )
     log (f'[{ch .slug }] 空闲超时，已停止后台拉取',min_interval =10.0 )
 def ensure_channel (ch ):
     now =time .time ()
@@ -3376,13 +4192,16 @@ def ensure_channel (ch ):
             wait_only =True 
         else :
             thread_dead =ch .thread is None or not ch .thread .is_alive ()
-            cache_stale =now -ch .last_ok >IDLE_TIMEOUT or (not ch .segments and (not ch .bk_playlist ))
+            stale_limit =IDLE_TIMEOUT if not thread_dead else BK_LOOP_IDLE_SEC 
+            cache_stale =now -ch .last_ok >stale_limit or (not ch .segments and (not ch .bk_playlist ))
             if cache_stale :
                 ch .segments .clear ()
                 ch .order .clear ()
                 ch .seen_keys .clear ()
                 ch .last_pdt =''
                 ch .bk_playlist =''
+                ch .bk_window .clear ()
+                ch .bk_window_seq =None
                 need_fetch =True 
             else :
                 need_fetch =False 
@@ -3391,11 +4210,11 @@ def ensure_channel (ch ):
             else :
                 return 
     if wait_only :
-        coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =15.0 )
+        coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =20.0 )
         return 
     try :
         if need_fetch :
-            coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =15.0 )
+            coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =20.0 )
         with ch .lock :
             has_data =bool (ch .segments or ch .bk_playlist )
         if thread_dead and has_data :
@@ -3431,7 +4250,7 @@ def build_playlist (ch ,holdback :bool =True ):
     res ='\n'.join (out )+'\n'
     with ch .lock :
         ch .last_built_playlist =res 
-        ch.last_built_source = 'jce'
+        ch.last_built_source = 'bk'
         ch .last_built_time =time .time ()
     return res 
 def trigger_background_refresh (ch ):
@@ -3443,13 +4262,6 @@ def trigger_background_refresh (ch ):
             build_playlist (ch ,holdback =True )
     threading .Thread (target =coalesce_refresh ,args =(ch .slug ,_do ),daemon =True ).start ()
 CHANNEL_MAP :dict [str ,Channel ]={c [0 ]:Channel (*c )for c in DEFAULT_CHANNELS }
-# JCE 在部分频道/网络下容易遇到限流或接口异常。
-# 仅对已验证需要 BK 的少数频道强制使用 BK。卫视频道默认 JCE 优先：当前诊断中多路 BK 返回 HTTP 403，
-# 强制 BK 会在首次播放时经历多轮请求与地址刷新，造成明显首播等待；JCE 失败时仍由 refresh_once 自动回退 BK。
-FORCE_BK ={'cctv11','cctv12','cctv14','cctv15','cctv16','cctv17','cctvfyjc','cctvdyjc','cctvhjjc'}
-for _s in FORCE_BK:
-    if _s in CHANNEL_MAP:
-        CHANNEL_MAP[_s].mode = 'bk'
 server_port :int =8767 
 server_start_time =time .time ()
 resolver :Resolver |None =None 
@@ -3472,13 +4284,26 @@ def get_channel_instance (slug :str )->Channel |None :
     meta =global_channel_dir .get_meta (canonical )
     if meta :
         ch =Channel (meta ['slug'],meta ['name'],meta ['sid'],meta ['pid'],meta ['defn'])
-        if canonical in FORCE_BK :
-            ch .mode ='bk'
         CHANNEL_MAP [canonical ]=ch 
         return ch 
     return None 
 engine_port =8787 
-ALLOWED_ENGINE_PROXY_SUFFIXES =('.cctv.cn','.cctv.com','.cctvpic.com','.citvc.com','.yangshipin.cn','.cntv.cn','.cntv.com','.myqcloud.com','.qqlive.com','.gtimg.cn','.smtcdns.net','.smtcdns.com','.tcdnlive.com','.alicdn.com','.alikunlun.com','.wscdns.com','.chinanetcenter.com','.bdydns.com','.ksyungslb.com','.ks-cdn.com')
+_engine_disabled =False 
+_engine_probe_state =(False ,0.0 )
+ALLOWED_ENGINE_PROXY_SUFFIXES =('.cctv.cn','.cctv.com','.cctv.com.cn','.cctvpic.com','.citvc.com','.yangshipin.cn','.cntv.cn','.cntv.com','.cgtn.com','.qqlive.com','.myqcloud.com','.gtimg.cn','.smtcdns.net','.smtcdns.com','.tcdnlive.com','.txlivecdn.com','.tcdnos.com','.tcdnos.net','.dnsv1.com','.apdcdn.com','.ovscdns.net','.ovscdns.com','.dayugslb.com','.cdntips.com','.cdntips.net','.qcloudcdn.com','.alicdn.com','.alikunlun.com','.alikunlun.net','.wscdns.com','.wsdvs.com','.wsglb0.com','.lxdns.com','.chinanetcenter.com','.bdydns.com','.bcelive.com','.ksyungslb.com','.ks-cdn.com','.ksyuncdn.com','.myhwcdn.com','.hwcdn.net','.hc-cdn.com','.hc-cdn.cn','.volccdn.com','.bytefcdn.com','.volcvideo.com','.jdgslb.com','.ctyuncdn.cn','.ctdns.cn','.cdnhwc1.com','.cdnhwc2.com','.cdnhwc3.com','.kunluncan.com','.kunlunaq.com','.kunlunar.com','.ourdvs.com','.chinacache.net','.wangsu.com','.tlivecloud.com')
+def _is_engine_available ()->bool :
+    global _engine_probe_state 
+    if _engine_disabled :
+        return False 
+    if companion_proc is not None and companion_proc .poll ()is None :
+        return True 
+    now =time .monotonic ()
+    cached_ok ,checked_at =_engine_probe_state 
+    if now -checked_at <10.0 :
+        return cached_ok 
+    ok =is_port_listening (engine_port )
+    _engine_probe_state =(ok ,now )
+    return ok 
 def _is_safe_engine_proxy_url (target :str ,_depth :int =0 )->bool :
     if _depth >2 :
         return False 
@@ -3498,13 +4323,40 @@ def _is_safe_engine_proxy_url (target :str ,_depth :int =0 )->bool :
         inner =qs .get ('url',[None ])[0 ]
         return bool (inner )and _is_safe_engine_proxy_url (inner ,_depth +1 )
     return any ((host ==s [1 :]or host .endswith (s )for s in ALLOWED_ENGINE_PROXY_SUFFIXES ))
+def _is_allowed_ts_proxy_url (target :str ,resolver_obj )->bool :
+    try :
+        parsed =urllib .parse .urlsplit (target )
+    except ValueError :
+        return False 
+    if parsed .scheme not in ('http','https'):
+        return False 
+    host =(parsed .hostname or '').lower ()
+    if not host or host in ('localhost','127.0.0.1','::1')or host .endswith ('.localhost'):
+        return False 
+    try :
+        ip =ipaddress .ip_address (host )
+        if ip .is_private or ip .is_loopback or ip .is_link_local or ip .is_multicast or ip .is_reserved or ip .is_unspecified :
+            return False 
+    except ValueError :
+        pass 
+    if any (host ==s [1 :]or host .endswith (s )for s in ALLOWED_ENGINE_PROXY_SUFFIXES ):
+        return True 
+    if resolver_obj is not None :
+        with resolver_obj .state_lock :
+            if host in getattr (resolver_obj .state ,'allowed_ts_hosts',()):
+                return True 
+            for entry in resolver_obj .state .cache .values ():
+                entry_host =(entry .final_host or url_host (entry .final_url )).lower ()
+                if entry_host and entry_host ==host :
+                    return True 
+    return False 
 def fetch_upstream_engine_playlist (canonical :str ,host :str ,proto :str ='http')->str |None :
     global engine_port 
     scheme =proto if proto in ('http','https')else 'http'
     for u in (f'http://127.0.0.1:{engine_port }/live/{canonical }.m3u8',f'http://127.0.0.1:{engine_port }/{canonical }.m3u8'):
         try :
             req =urllib .request .Request (u ,headers ={'User-Agent':UA })
-            with urllib .request .urlopen (req ,timeout =10.0 )as resp :
+            with loopback_opener.open(req, timeout=10.0) as resp:
                 if resp .status ==200 :
                     text =resp .read ().decode ('utf-8',errors ='ignore')
                     if '#EXTM3U'in text :
@@ -3515,6 +4367,8 @@ def fetch_upstream_engine_playlist (canonical :str ,host :str ,proto :str ='http
                             if not line_str :
                                 continue 
                             if line_str .startswith ('#'):
+                                if line_str .startswith ('#EXT-X-')and 'URI="'in line_str :
+                                    line_str =re .sub (r'([:,]URI=")([^"]+)(")',lambda m :m [1 ]+urllib .parse .urljoin (u ,m [2 ])+m [3 ],line_str )
                                 out_lines .append (line_str )
                             else :
                                 if line_str .startswith ('http://')or line_str .startswith ('https://'):
@@ -3528,6 +4382,7 @@ def fetch_upstream_engine_playlist (canonical :str ,host :str ,proto :str ='http
     return None 
 class Handler (BaseHTTPRequestHandler ):
     server_version = f'ysp-live/{__version__}'
+    timeout = 30
     def log_message (self ,fmt ,*args ):
         pass 
     def _send (self ,code ,body ,ctype ='text/plain; charset=utf-8',head_only =False ,extra_headers =None ):
@@ -3544,62 +4399,559 @@ class Handler (BaseHTTPRequestHandler ):
             self .end_headers ()
             if not head_only :
                 self .wfile .write (data )
-        except (BrokenPipeError ,ConnectionResetError ):
+        except ConnectionError :
             pass 
     def do_HEAD (self ):
         self .do_GET (head_only =True )
     def send_live_playlist(self, ch, source, playlist, head_only, cached=False):
         headers = {'X-SWR': 'HIT'} if cached else {}
-        if ch.slug in active_backend_channels:
-            scheme = self.headers.get('X-Forwarded-Proto', 'http').split(',')[0].strip().lower()
-            origin = f"{scheme}://{self.headers.get('Host', f'localhost:{server_port}')}"
-            with ch.lock:
-                previous = ch.timeline.source
-                source, playlist = ch.timeline.publish(source, playlist, self.live_request_started, origin)
-                upgraded = previous in ('jce', 'bk', 'engine') and ch.timeline.source == 'device'
-            if upgraded:
-                log(f'[{ch.slug}] 直播播放列表已自动切换到高码率')
+        raw_proto = self.headers.get('X-Forwarded-Proto', 'http').split(',')[0].strip().lower()
+        scheme = raw_proto if raw_proto in ('http', 'https') else 'http'
+        host_hdr = header_value_clean(self.headers.get('Host', f'localhost:{server_port}')).strip() or f'localhost:{server_port}'
+        origin = f"{scheme}://{host_hdr}"
+        with ch.lock:
+            previous = ch.timeline.source
+            source, playlist = ch.timeline.publish(source, playlist, self.live_request_started, origin)
+            upgraded = previous in ('bk', 'engine') and ch.timeline.source == 'device'
+        if upgraded:
+            log(f'[{ch.slug}] 直播播放列表已自动切换到高码率')
         headers['X-YSP-Source'] = source
         self._send(200, playlist, 'application/vnd.apple.mpegurl', head_only=head_only, extra_headers=headers)
+
+    def _send_bk_segment (self ,slug :str ,key :str ,head_only :bool ):
+        ch =CHANNEL_MAP .get (slug )
+        seg =None 
+        if ch :
+            ch .last_access =time .time ()
+            with ch .lock :
+                seg =ch .bk_segments .get (key )
+        if not seg or time .monotonic ()>=seg [2 ]:
+            self ._send (404 ,'分片已过期或不存在\n',head_only =head_only )
+            return 
+        seg_url ,seg_headers ,_expire_at ,*rest =seg 
+        alt_urls =rest [0 ]if rest else ()
+        range_header =self .headers .get ('Range')
+        bk_cache_key =f'bkseg:{slug }:{key }'
+        if not range_header and not head_only :
+            cached_item =global_ts_cache .get (seg_url )or global_ts_cache .get (bk_cache_key )
+            if cached_item is not None :
+                cached_bytes ,cached_headers =cached_item 
+                try :
+                    self .send_response (200 )
+                    has_cl =False 
+                    for k ,v in cached_headers .items ():
+                        if k .lower ()=='content-length':
+                            has_cl =True 
+                        self .send_header (k ,v )
+                    if not has_cl :
+                        self .send_header ('Content-Length',str (len (cached_bytes )))
+                    self .send_header ('X-Cache','HIT-RAM')
+                    self .send_header ('Access-Control-Allow-Origin','*')
+                    self .send_header ('Cache-Control','public, max-age=300')
+                    self .end_headers ()
+                    self .wfile .write (cached_bytes )
+                    return 
+                except ConnectionError :
+                    return 
+        delays =(0.1 ,0.2 ,0.3 ,0.4 )
+        method ='HEAD'if head_only else 'GET'
+        targets =[(seg_url ,seg_headers )]
+        for alt_u in alt_urls :
+            if 'playback-cdn'in alt_u .lower ()and seg_headers :
+                targets .append ((alt_u ,seg_headers ))
+                targets .append ((alt_u ,{}))
+            else :
+                targets .append ((alt_u ,{}))
+                if seg_headers :
+                    targets .append ((alt_u ,seg_headers ))
+        while len (targets )<5 :
+            targets .append ((seg_url ,seg_headers ))
+        targets =sorted (targets [:5 ],key =lambda item :1 if _bk_is_host_penalized (urllib .parse .urlsplit (item [0 ])[:2 ])else 0 )
+        unique_seg_hosts =max (1 ,len ({urllib .parse .urlsplit (tu )[:2 ]for tu ,_ in targets }))
+        saw_incomplete =False 
+        real_up_seg =(_bk_http_open is _ORIG_BK_HTTP_OPEN and bk_playurls is _ORIG_BK_PLAYURLS and urllib .request .urlopen is _ORIG_URLOPEN )
+        for attempt ,(target_u ,target_hdrs )in enumerate (targets ):
+            if attempt >0 and _is_socket_closed (self .connection ):
+                return 
+            try :
+                seg_timeout =2.5 if head_only else (3.5 if (attempt ==0 and unique_seg_hosts >1 )else (6.0 if attempt <len (targets )-1 else 10.0 ))
+                if attempt >=unique_seg_hosts and saw_incomplete and not range_header and not head_only and _bk_http_open is _ORIG_BK_HTTP_OPEN :
+                    status ,resp_headers ,_final_u ,data =_bk_fetch_ts_via_ranges (target_u ,target_hdrs ,timeout =5.0 )
+                else :
+                    status ,resp_headers ,_final_u ,data =_bk_http_open (target_u ,target_hdrs ,'*/*',method ,timeout =seg_timeout ,range_header =range_header )
+                pass_headers ={}
+                for k ,v in resp_headers .items ():
+                    if k .lower ()in ('content-type','content-range','accept-ranges','content-length'):
+                        pass_headers [k ]=v 
+                if head_only :
+                    self ._send (status ,b'',resp_headers .get ('Content-Type','video/mp2t'),head_only =True ,extra_headers =pass_headers )
+                    return 
+                ctype =(resp_headers .get ('Content-Type')or '').lower ()
+                too_short =(real_up_seg and status ==200 and not range_header and len (data )<32768 )
+                if not data or too_short or (status ==200 and ctype .startswith ('text/html')):
+                    if too_short :
+                        _bk_mark_host_slow (target_u )
+                        saw_incomplete =True 
+                    if attempt <len (targets )-1 :
+                        time .sleep (delays [attempt ])
+                        continue 
+                    self ._send (502 ,'BK 视频分片响应无效\n',head_only =False )
+                    return 
+                _bk_clear_host_slow (target_u ) 
+                out_headers ={k :v for k ,v in pass_headers .items ()if k .lower ()!='content-length'}
+                out_headers .setdefault ('Content-Type','video/mp2t')
+                out_headers ['Content-Length']=str (len (data ))
+                if status ==200 and not range_header :
+                    global_ts_cache .set (seg_url ,data ,out_headers )
+                    global_ts_cache .set (bk_cache_key ,data ,out_headers )
+                try :
+                    self .send_response (status )
+                    for k ,v in out_headers .items ():
+                        self .send_header (k ,v )
+                    self .send_header ('X-Cache','MISS-UPSTREAM')
+                    self .send_header ('Access-Control-Allow-Origin','*')
+                    self .send_header ('Cache-Control','public, max-age=300')
+                    self .end_headers ()
+                    self .wfile .write (data )
+                except ConnectionError :
+                    pass 
+                return 
+            except urllib .error .HTTPError as exc :
+                with exc :
+                    try :
+                        exc .read ()
+                    except Exception :
+                        pass 
+                    ra =exc .headers .get ('Retry-After','')if exc .headers else ''
+                    if exc .code in (403 ,429 ,500 ,502 ,503 ,504 )and attempt <len (targets )-1 and not _bk_retry_after_long (exc ):
+                        time .sleep (delays [attempt ])
+                        continue 
+                    log (f'[{slug }] BK 视频分片 HTTP {exc .code }',min_interval =15 )
+                    extra ={'Retry-After':ra }if ra else None 
+                    self ._send (exc .code ,f'BK 视频分片 HTTP {exc .code }\n',head_only =head_only ,extra_headers =extra )
+                    return 
+            except (http .client .HTTPException ,OSError )as exc :
+                if isinstance (exc ,http .client .IncompleteRead ):
+                    saw_incomplete =True 
+                if attempt <len (targets )-1 :
+                    time .sleep (delays [attempt ])
+                    continue 
+                log (f'[{slug }] BK 视频分片读取失败: {type (exc ).__name__ }',min_interval =15 )
+                self ._send (502 ,'BK 视频分片读取失败\n',head_only =head_only )
+                return 
+
+    @staticmethod
+    def _build_vod_targets (u :str ,hdrs :dict |None ,alt_hosts :tuple )->list [tuple [str ,dict ]]:
+        tp =urllib .parse .urlsplit (u )
+        alts =[]
+        for alt_s ,alt_n in (alt_hosts or ()):
+            if (alt_s ,alt_n )!=(tp .scheme ,tp .netloc ):
+                alts .append (urllib .parse .urlunsplit ((alt_s ,alt_n ,tp .path ,tp .query ,'')))
+        hdrs_copy =dict (hdrs or {})
+        pairs =[(u ,hdrs_copy )]+[(au ,hdrs_copy )for au in alts ]
+        mult =2 if len (pairs )>=2 else 3
+        return (pairs *mult )[:6 ]
+
+    @staticmethod
+    def _refresh_vod_seq (sess :dict ,ch ,seg_num :int ,failed_token_ts :float ,force_gap :bool =False )->tuple [str ,dict ,tuple ]:
+        global _active_catchup_count
+        with sess ['lock']:
+            if (not force_gap )and sess ['token_ts']!=failed_token_ts and (time .monotonic ()-sess ['token_ts'])<15.0 :
+                u =sess ['seg_overrides'].get (seg_num )or f"{sess ['prefix']}{seg_num }{sess ['suffix']}"
+                return u ,dict (sess ['headers']),sess ['alt_hosts']
+            now_wall =int (time .time ())
+            est_ts =max (int (sess ['start_ts']),int (sess ['start_pdt']+(seg_num -sess ['start_seq'])*sess ['avg_dur']))
+            est_ts =min (est_ts ,max (int (sess ['start_ts']),now_wall -10 ))
+            pref =sess .get ('preferred_origin')
+            with _active_catchup_lock :
+                _active_catchup_count +=1
+            try :
+                if _resolve_bk_point is _ORIG_RESOLVE_BK_POINT :
+                    res =_resolve_bk_point (ch ,est_ts ,validate_first =False ,preferred_origin =pref )
+                else :
+                    res =_resolve_bk_point (ch ,est_ts ,validate_first =False )
+            finally :
+                with _active_catchup_lock :
+                    _active_catchup_count =max (0 ,_active_catchup_count -1 )
+            sess ['headers']=dict (res ['headers'])
+            sess ['alt_hosts']=res ['alt_hosts']
+            sess ['token_ts']=res ['mono_ts']
+            apply_pref =bool (pref and len (pref )==2 and pref in res ['alt_hosts'])
+            matched =[]
+            for e in res ['entries']:
+                eu =_replace_url_origin (e ['url'],pref [0 ],pref [1 ])if apply_pref else e ['url']
+                em =_BK_SEQ_SEG_RE .match (eu )
+                if em :
+                    matched .append ((int (em .group (2 )),em .group (1 ),em .group (3 ),eu ))
+            if matched :
+                for mseq ,mpfx ,msfx ,mu in matched :
+                    if mseq ==seg_num :
+                        sess ['prefix'],sess ['suffix']=mpfx ,msfx
+                        sess ['seg_overrides'][seg_num ]=mu
+                        return mu ,dict (sess ['headers']),sess ['alt_hosts']
+                closest =min (matched ,key =lambda it :abs (it [0 ]-seg_num ))
+                sess ['prefix'],sess ['suffix']=closest [1 ],closest [2 ]
+                if force_gap :
+                    sess ['seg_overrides'][seg_num ]=closest [3 ]
+                    return closest [3 ],dict (sess ['headers']),sess ['alt_hosts']
+                return f"{closest [1 ]}{seg_num }{closest [2 ]}",dict (sess ['headers']),sess ['alt_hosts']
+            u =res ['entries'][0 ]['url']
+            if apply_pref :
+                u =_replace_url_origin (u ,pref [0 ],pref [1 ])
+            if force_gap :
+                sess ['seg_overrides'][seg_num ]=u
+            return u ,dict (sess ['headers']),sess ['alt_hosts']
+
+    @staticmethod
+    def _resolve_vod_slot (sess :dict ,ch ,idx :int ,force :bool =False )->tuple [str ,dict ,tuple ]:
+        global _active_catchup_count
+        with sess ['lock']:
+            item =sess ['slot_urls'].get (idx )
+            now_mono =time .monotonic ()
+            if (not force )and item and (now_mono -item [3 ])<240.0 :
+                return item [0 ],dict (item [1 ]),item [2 ]
+            now_wall =int (time .time ())
+            target_ts =max (int (sess ['start_ts']),int (sess ['base_pdt']+idx *sess ['slot_dur']))
+            target_ts =min (target_ts ,max (int (sess ['start_ts']),now_wall -10 ))
+            pref =sess .get ('preferred_origin')
+            with _active_catchup_lock :
+                _active_catchup_count +=1
+            try :
+                if _resolve_bk_point is _ORIG_RESOLVE_BK_POINT :
+                    res =_resolve_bk_point (ch ,target_ts ,validate_first =False ,preferred_origin =pref )
+                else :
+                    res =_resolve_bk_point (ch ,target_ts ,validate_first =False )
+            finally :
+                with _active_catchup_lock :
+                    _active_catchup_count =max (0 ,_active_catchup_count -1 )
+            base_pdt =float (sess ['base_pdt'])
+            slot_dur =float (sess ['slot_dur'])
+            total_slots =int (sess ['total_slots'])
+            hdrs =dict (res ['headers'])
+            alts =res ['alt_hosts']
+            best_entry =None
+            best_dist =float ('inf')
+            for e_i ,e in enumerate (res ['entries']):
+                epdt =e .get ('pdt')
+                if epdt is not None :
+                    s_idx =int (round ((epdt -base_pdt )/slot_dur ))
+                    dist =abs (s_idx -idx )
+                else :
+                    s_idx =idx +e_i
+                    dist =e_i
+                if 0 <=s_idx <total_slots :
+                    sess ['slot_urls'][s_idx ]=(e ['url'],hdrs ,alts ,res ['mono_ts'])
+                if dist <best_dist :
+                    best_dist =dist
+                    best_entry =e ['url']
+            if idx not in sess ['slot_urls']and best_entry :
+                sess ['slot_urls'][idx ]=(best_entry ,hdrs ,alts ,res ['mono_ts'])
+            chosen =sess ['slot_urls'][idx ]
+            return chosen [0 ],dict (chosen [1 ]),chosen [2 ]
+
+    def _send_bk_vod_segment (self ,slug :str ,sid :str ,seg_num :int ,head_only :bool ):
+        global _last_catchup_at 
+        _last_catchup_at =time .monotonic ()
+        ch =CHANNEL_MAP .get (slug )
+        with _bk_vod_lock :
+            sess =_bk_vod_sessions .get (sid )
+            now_mono =time .monotonic ()
+            if sess and sess .get ('slug')==slug and (now_mono -sess .get ('last_access',0 ))<BK_VOD_SESSION_TTL :
+                sess ['last_access']=now_mono
+                _bk_vod_sessions .move_to_end (sid )
+            else :
+                if sess and (now_mono -sess .get ('last_access',0 ))>=BK_VOD_SESSION_TTL :
+                    _bk_vod_sessions .pop (sid ,None )
+                sess =None
+        if not ch or not sess :
+            self ._send (404 ,'回看会话已过期或不存在\n',head_only =head_only )
+            return
+        cache_key =f'bkvod:{slug }:{sid }:{seg_num }'
+        range_header =self .headers .get ('Range')
+        if not range_header and not head_only :
+            cached_item =global_ts_cache .get (cache_key )
+            if cached_item is not None :
+                cached_bytes ,cached_headers =cached_item
+                try :
+                    self .send_response (200 )
+                    has_cl =False
+                    has_ar =False
+                    for k ,v in cached_headers .items ():
+                        kl =k .lower ()
+                        if kl =='content-length':
+                            has_cl =True
+                        elif kl =='accept-ranges':
+                            has_ar =True
+                        self .send_header (k ,v )
+                    if not has_cl :
+                        self .send_header ('Content-Length',str (len (cached_bytes )))
+                    if not has_ar :
+                        self .send_header ('Accept-Ranges','bytes')
+                    self .send_header ('X-Cache','HIT-RAM')
+                    self .send_header ('Access-Control-Allow-Origin','*')
+                    self .send_header ('Cache-Control','public, max-age=300')
+                    self .end_headers ()
+                    self .wfile .write (cached_bytes )
+                    return
+                except ConnectionError :
+                    return
+        method ='HEAD'if head_only else 'GET'
+        token_ts_snap =0.0
+        try :
+            if sess ['mode']=='seq':
+                with sess ['lock']:
+                    token_ts_snap =float (sess ['token_ts'])
+                    primary_u =sess ['seg_overrides'].get (seg_num )or f"{sess ['prefix']}{seg_num }{sess ['suffix']}"
+                    hdrs =dict (sess ['headers'])
+                    alts =sess ['alt_hosts']
+                if (time .monotonic ()-token_ts_snap )>=240.0 :
+                    try :
+                        primary_u ,hdrs ,alts =self ._refresh_vod_seq (sess ,ch ,seg_num ,token_ts_snap ,force_gap =False )
+                        with sess ['lock']:
+                            token_ts_snap =float (sess ['token_ts'])
+                    except Exception as pre_exc :
+                        if _is_bk_copyright_error (str (pre_exc )):
+                            raise
+            else :
+                primary_u ,hdrs ,alts =self ._resolve_vod_slot (sess ,ch ,seg_num ,force =False )
+                pref =sess .get ('preferred_origin')
+                if pref and len (pref )==2 and pref in alts :
+                    primary_u =_replace_url_origin (primary_u ,pref [0 ],pref [1 ])
+        except Exception as exc :
+            err_msg =str (exc )
+            code =403 if _is_bk_copyright_error (err_msg )else 502
+            self ._send (code ,f'BK 回看分片解析失败: {err_msg }\n',head_only =head_only )
+            return
+
+        last_code =502
+        last_err ='BK 回看分片读取失败'
+        for outer in range (2 ):
+            targets =sorted (self ._build_vod_targets (primary_u ,hdrs ,alts ),key =lambda item :1 if _bk_is_host_penalized (urllib .parse .urlsplit (item [0 ])[:2 ])else 0 )
+            unique_hosts =max (1 ,len ({urllib .parse .urlsplit (tu )[:2 ]for tu ,_ in targets }))
+            seen_403_hosts =set ()
+            need_gap =False
+            can_refresh =False
+            saw_incomplete =False
+            for att ,(tu ,th )in enumerate (targets ):
+                if att >0 and _is_socket_closed (self .connection ):
+                    return
+                try :
+                    vod_timeout =2.5 if head_only else (3.5 if (att ==0 and unique_hosts >1 )else (6.5 if att <len (targets )-1 else 10.0 ))
+                    if att >=unique_hosts and saw_incomplete and not range_header and not head_only and _bk_http_open is _ORIG_BK_HTTP_OPEN :
+                        status ,resp_headers ,_fu ,data =_bk_fetch_ts_via_ranges (tu ,th ,timeout =5.0 )
+                    else :
+                        status ,resp_headers ,_fu ,data =_bk_http_open (tu ,th ,'*/*',method ,timeout =vod_timeout ,range_header =range_header )
+                    pass_headers ={}
+                    for k ,v in resp_headers .items ():
+                        if k .lower ()in ('content-type','content-range','accept-ranges','content-length'):
+                            pass_headers [k ]=v
+                    if head_only :
+                        pass_headers .setdefault ('Accept-Ranges','bytes')
+                        self ._send (status ,b'',resp_headers .get ('Content-Type','video/mp2t'),head_only =True ,extra_headers =pass_headers )
+                        return
+                    ctype =(resp_headers .get ('Content-Type')or '').lower ()
+                    too_short_vod =(_bk_http_open is _ORIG_BK_HTTP_OPEN and bk_playurls is _ORIG_BK_PLAYURLS and urllib .request .urlopen is _ORIG_URLOPEN and status ==200 and not range_header and len (data )<32768 )
+                    if not data or too_short_vod or status not in (200 ,206 )or ctype .startswith ('text/html')or (status ==200 and not range_header and data [0 ]!=0x47 ):
+                        if too_short_vod :
+                            _bk_mark_host_slow (tu )
+                            saw_incomplete =True
+                        last_code =502
+                        last_err ='BK 回看分片内容无效'
+                        can_refresh =True
+                        continue
+                    _bk_clear_host_slow (tu )
+                    win_origin =urllib .parse .urlsplit (tu )[:2 ]
+                    if win_origin !=urllib .parse .urlsplit (primary_u )[:2 ]and win_origin [0 ]=='https'and win_origin [1 ]:
+                        with sess ['lock']:
+                            sess ['preferred_origin']=win_origin
+                            if sess ['mode']=='seq'and sess .get ('prefix'):
+                                sess ['prefix']=_replace_url_origin (sess ['prefix'],win_origin [0 ],win_origin [1 ])
+                    out_headers ={k :v for k ,v in pass_headers .items ()if k .lower ()!='content-length'}
+                    out_headers .setdefault ('Content-Type','video/mp2t')
+                    out_headers .setdefault ('Accept-Ranges','bytes')
+                    out_headers ['Content-Length']=str (len (data ))
+                    if status ==200 and not range_header :
+                        global_ts_cache .set (cache_key ,data ,out_headers )
+                    try :
+                        self .send_response (status )
+                        for k ,v in out_headers .items ():
+                            self .send_header (k ,v )
+                        self .send_header ('X-Cache','MISS-UPSTREAM')
+                        self .send_header ('Access-Control-Allow-Origin','*')
+                        self .send_header ('Cache-Control','public, max-age=300')
+                        self .end_headers ()
+                        self .wfile .write (data )
+                    except ConnectionError :
+                        pass
+                    return
+                except urllib .error .HTTPError as exc :
+                    with exc :
+                        try :
+                            exc .read ()
+                        except Exception :
+                            pass
+                        last_code =exc .code
+                        last_err =f'BK 回看分片 HTTP {exc .code }'
+                        if exc .code in (404 ,410 ):
+                            need_gap =True
+                            can_refresh =True
+                            break
+                        if exc .code ==403 and not _bk_retry_after_long (exc ):
+                            can_refresh =True
+                            seen_403_hosts .add (urllib .parse .urlsplit (tu )[:2 ])
+                            if len (seen_403_hosts )>=unique_hosts :
+                                break
+                            if att <len (targets )-1 :
+                                time .sleep (0.1 )
+                                continue
+                        if exc .code in (429 ,500 ,502 ,503 ,504 )and not _bk_retry_after_long (exc ):
+                            can_refresh =True
+                            if att <len (targets )-1 :
+                                time .sleep (0.15 )
+                                continue
+                        else :
+                            break
+                except (http .client .HTTPException ,OSError )as exc :
+                    _bk_mark_host_slow (tu )
+                    if isinstance (exc ,http .client .IncompleteRead ):
+                        saw_incomplete =True
+                    last_code =502
+                    last_err =f'BK 回看分片读取失败: {type (exc ).__name__ }'
+                    can_refresh =True
+                    if att <len (targets )-1 :
+                        time .sleep (0.15 )
+            if outer ==0 and can_refresh :
+                if _is_socket_closed (self .connection ):
+                    return
+                try :
+                    if sess ['mode']=='seq':
+                        primary_u ,hdrs ,alts =self ._refresh_vod_seq (sess ,ch ,seg_num ,token_ts_snap ,force_gap =need_gap )
+                    else :
+                        primary_u ,hdrs ,alts =self ._resolve_vod_slot (sess ,ch ,seg_num ,force =True )
+                    continue
+                except Exception as exc :
+                    err_msg =str (exc )
+                    if _is_bk_copyright_error (err_msg ):
+                        self ._send (403 ,f'[{slug }] 版权限制无法回看: {err_msg }\n',head_only =head_only )
+                        return
+                    break
+            break
+        self ._send (last_code ,f'{last_err }\n',head_only =head_only )
+
+    def _try_device_playlist (self ,canonical :str ,ch ,host :str ,proto :str ,head_only :bool ,bypass_debounce :bool =False )->bool :
+        global _device_transport_fails ,_device_transport_cooldown_until 
+        if canonical not in active_backend_channels or not resolver_ready ()or resolver is None :
+            return False 
+        if isinstance (resolver ,Resolver )and time .monotonic ()<_device_transport_cooldown_until :
+            return False 
+        if resolver .is_channel_in_cooldown (canonical ):
+            return False 
+        if bypass_debounce and isinstance (resolver ,Resolver ):
+            with resolver .state_lock :
+                resolver .state .zap_generations [canonical ]=resolver .state .zap_generations .get (canonical ,0 )+1 
+                resolver .state .zap_pending_channels .discard (canonical )
+                if resolver .state .zap_pending ==canonical :
+                    resolver .state .zap_pending =''
+        prev_fail =resolver .get_channel_failure_info (canonical )
+        try :
+            pl =resolver .fetch_channel_playlist (canonical ,host ,proto ,bypass_debounce =bypass_debounce )
+            if pl and '#EXTM3U'in pl and ('#EXTINF:'in pl or '#EXT-X-STREAM-INF:'in pl ):
+                if isinstance (resolver ,Resolver ):
+                    _device_transport_fails =0 
+                    _device_transport_cooldown_until =0.0 
+                self .send_live_playlist (ch ,'device',pl ,head_only )
+                return True 
+        except Exception as e :
+            err_low =str (e ).lower ()
+            if isinstance (resolver ,Resolver ):
+                if any ((tok in err_low for tok in ('connection refused','timed out','network is unreachable','name or service not known','upstream segment','upstream m3u8'))):
+                    _device_transport_fails +=1 
+                    if _device_transport_fails >=2 :
+                        _device_transport_cooldown_until =time .monotonic ()+120.0 
+                else :
+                    _device_transport_fails =0 
+            with resolver .state_lock :
+                resolver .state .cache .pop (canonical ,None )
+                resolver .state .playlist_cache .pop (canonical ,None )
+                cur_fail =resolver .state .channel_failures .get (canonical )
+                if cur_fail is None or cur_fail ==prev_fail :
+                    fail_cnt =(cur_fail [2 ]+1 )if cur_fail else 1 
+                    resolver .state .channel_failures [canonical ]=(now_f64 (),str (e ),fail_cnt )
+            fail_info =resolver .get_channel_failure_info (canonical )if resolver else None 
+            fail_cnt =fail_info [2 ]if fail_info else 1 
+            if fail_cnt <=1 :
+                cd_sec =15 
+            elif fail_cnt ==2 :
+                cd_sec =60 
+            else :
+                cd_sec =120 
+            clean_err =str (e ).strip ()
+            log (f'[{canonical }] 高码率播放暂时受限 ({clean_err })，平滑回退 1080p (冷却 {cd_sec }s)',min_interval =5.0 )
+        return False 
 
     def do_GET (self ,head_only =False ):
         parts =urllib .parse .urlsplit (self .path )
         path =parts .path 
+        m_bk_vod =re .fullmatch (r'/bk-vod/([\w-]+)/([a-f0-9]{16})/(\d+)\.ts',path )
+        if m_bk_vod :
+            self ._send_bk_vod_segment (m_bk_vod .group (1 ),m_bk_vod .group (2 ),int (m_bk_vod .group (3 )),head_only )
+            return 
+        m_bk =re .fullmatch (r'/bk/([\w-]+)/([a-f0-9]{64})\.ts',path )
+        if m_bk :
+            self ._send_bk_segment (*m_bk .groups (),head_only )
+            return 
         catchup_times =parse_catchup_query (parts .query )
         if path in ('/','/index.html'):
-            host =self .headers .get ('Host',f'localhost:{server_port }')
+            host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
             text =(
             f"====================================================\n"
             f"ysp-live IPTV 直播网关运行中 (端口: {server_port })\n"
-            f"📢 官方发布社区: {AUTHOR_COMMUNITY}\n"
-            f"📢 官方发布频道: {AUTHOR_CHANNEL}\n"
+            f"📢 TMXK 首发与更新\n"
+            f"📢 社区: 大亨分享 ({AUTHOR_COMMUNITY})\n"
+            f"📢 频道: TMXKの分享 ({AUTHOR_CHANNEL})\n"
             f"⚠️ 严正声明: 其他任何渠道均非作者发布！\n"
             f"====================================================\n\n"
             f"全频道订阅: http://{host }/all.m3u\n"
             f"系统健康度: http://{host }/health\n"
             f"实时诊断日志: http://{host }/diag\n"
             )
+            if _hsj and _hsj .enabled ():
+                text +=f"海外扩展订阅: http://{host }/overseas.m3u\n"
             self ._send (200 ,text ,'text/plain; charset=utf-8',head_only =head_only )
             return 
         if path =='/favicon.ico':
             fav ='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text y=".9em" font-size="90">📺</text></svg>'
             self ._send (200 ,fav ,'image/svg+xml',head_only =head_only )
             return 
+        if path .startswith ('/logos/')and path .endswith ('.png'):
+            fname =path [len ('/logos/'):]
+            if re .fullmatch (r'[a-z0-9-]+\.png',fname ):
+                logo_path =os .path .join (LOGOS_DIR ,fname )
+                if os .path .isfile (logo_path ):
+                    try :
+                        with open (logo_path ,'rb')as lf :
+                            logo_bytes =lf .read ()
+                        self ._send (200 ,logo_bytes ,'image/png',head_only =head_only )
+                    except OSError :
+                        self ._send (404 ,'not found\n',head_only =head_only )
+                    return 
         if path =='/health':
             now =time .time ()
-            sess =resolver .state .app_session if resolver else None 
+            if resolver :
+                lock =getattr (resolver ,'state_lock',None )
+                cm =lock if hasattr (lock ,'__enter__')else contextlib .nullcontext ()
+                with cm :
+                    sess =resolver .state .app_session 
+                    sessions_snap =list (resolver .state .sessions .values ())
+            else :
+                sess =None 
+                sessions_snap =[]
             engine_ready =resolver_ready ()
             cache_info =global_ts_cache .stats ()
-            active_slots =len ([s for s in (resolver .state .sessions .values ()if resolver else [])if s and resolver .app_session_fresh (s )])
-            jce_cached_cnt =sum (1 for c in CHANNEL_MAP .values ()if c .jce_m3u8_url and now <c .jce_url_hard_expire )
+            active_slots =len ([s for s in sessions_snap if s and resolver .app_session_fresh (s )])
             health_data ={
             "ok":True ,
             "version":__version__ ,
-            "jce":{
-            "protocol":"ios-50001",
-            "cached_live_windows":jce_cached_cnt ,
-            **global_jce_gate .stats (),
-            },
             "author_community":AUTHOR_COMMUNITY ,
             "author_channel":AUTHOR_CHANNEL ,
             "notice":"其他渠道均非作者发布！",
@@ -3614,18 +4966,18 @@ class Handler (BaseHTTPRequestHandler ):
             "channels":len (global_channel_dir .unique_channels ()),
             "ts_cache":cache_info ,
             "huashijie":(_hsj .status ()if _hsj else {"provider":"huashijie","enabled":False}),
-            "routes":["/","/all.m3u","/diag","/health","/<channel>.m3u8","/hsj_<id>.m3u8","/proxy.ts"]
+            "routes":["/","/all.m3u","/overseas.m3u","/diag","/health","/<channel>.m3u8","/hsj_<id>.m3u8","/proxy.ts"]
             }
             self ._send (200 ,json .dumps (health_data ,ensure_ascii =False ,indent =2 ),'application/json; charset=utf-8',head_only =head_only )
             return 
         if path =='/all.m3u':
-            host =self .headers .get ('Host',f'localhost:{server_port }')
-            proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()or 'http'
+            host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
+            raw_proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()
+            proto =raw_proto if raw_proto in ('http','https')else 'http'
             qs =urllib .parse .parse_qs (parts .query )
             target_group =qs .get ('group',[None ])[0 ]
             k4_val =qs .get ('k4',['0'])[0 ].lower ()
             only_4k =k4_val in ('1','true','yes')
-            lines_mode =qs .get ('lines',['all'])[0 ].lower ()
             lines =[
             '#EXTM3U url-tvg="https://epg.zsdc.eu.org/t.xml.gz,https://epg.pw/xmltv/epg_CN.xml.gz" x-tvg-url="https://epg.zsdc.eu.org/t.xml.gz"',
             '#EXT-X-APTV-PREVIEW: FALSE',
@@ -3637,6 +4989,8 @@ class Handler (BaseHTTPRequestHandler ):
                 name =ch_meta ['name']
                 grp =ch_meta ['group']
                 logo =ch_meta ['logo']
+                if logo .startswith ('/'):
+                    logo =f'{proto }://{host }{logo }'
                 tid =ch_meta ['tvg_id']
                 if target_group and target_group not in grp :
                     continue 
@@ -3647,9 +5001,27 @@ class Handler (BaseHTTPRequestHandler ):
                     attrs +=' catchup="append" catchup-days="7" catchup-source="?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"'
                 lines .append (f'#EXTINF:-1{attrs },{name }')
                 lines .append (f'{proto }://{host }/{slug }.m3u8')
+            lines_mode =qs .get ('lines',['all'])[0 ].lower ()
             if lines_mode not in ('main','0','no','off')and not only_4k :
                 if qs .get ('hsj',['1'])[0 ].lower ()not in ('0','false','no','off'):
                     lines .extend (huashijie_m3u_lines (proto ,host ,target_group ))
+            self ._send (200 ,'\n'.join (lines )+'\n','application/vnd.apple.mpegurl',head_only =head_only )
+            return 
+        if path =='/overseas.m3u':
+            if not _hsj or not _hsj .enabled ():
+                self ._send (404 ,'华视界线路未启用（需配置 YSP_HSJ_TOKEN）\n',head_only =head_only )
+                return 
+            host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
+            raw_proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()
+            proto =raw_proto if raw_proto in ('http','https')else 'http'
+            qs2 =urllib .parse .parse_qs (parts .query )
+            lines =[
+            '#EXTM3U url-tvg="https://epg.zsdc.eu.org/t.xml.gz,https://epg.pw/xmltv/epg_CN.xml.gz" x-tvg-url="https://epg.zsdc.eu.org/t.xml.gz"',
+            '#EXT-X-APTV-PREVIEW: FALSE',
+            '#EXT-X-APTV-LATENCY: FALSE',
+            '#EXT-X-APTV-LOGO: FALSE'
+            ]
+            lines .extend (huashijie_m3u_lines (proto ,host ,qs2 .get ('group',[None ])[0 ],overseas_only =True ))
             self ._send (200 ,'\n'.join (lines )+'\n','application/vnd.apple.mpegurl',head_only =head_only )
             return 
         if path =='/diag':
@@ -3663,29 +5035,37 @@ class Handler (BaseHTTPRequestHandler ):
             info .append ("⚠️ 其他任何分发渠道均非作者本人！")
             info .append ("====================================================")
             engine_status ='就绪'if resolver_ready ()else '未就绪(1080p自动回退)'
-            s0 =resolver .state .sessions .get (0 )if resolver else None 
+            if resolver :
+                lock =getattr (resolver ,'state_lock',None )
+                cm =lock if hasattr (lock ,'__enter__')else contextlib .nullcontext ()
+                with cm :
+                    s0 =resolver .state .sessions .get (0 )
+            else :
+                s0 =None 
             if s0 and resolver :
                 resolver .evict_idle_links (s0 ,LINK_IDLE_TIMEOUT )
             links_limit_cfg =getattr (resolver .args ,'links_per_device',6 )if resolver else 6 
             pool_ch_count =len (active_backend_channels )
             info .append (f"单设备并发池状态: {engine_status }")
-            info .append (f"高码率设备状态 ({pool_ch_count } 路共用): {('有效'if s0 and resolver and resolver .app_session_fresh (s0 )else '未就绪')}, 占用={len (s0 .linked_channels )if s0 else 0 }/{links_limit_cfg }, 心跳={(s0 .heartbeat_count if s0 else 0 )}, GUID={(s0 .cloud_guid if s0 else '无')}")
-            if s0 and s0 .last_heartbeat_error :
-                info .append (f'Slot 0 心跳日志: {s0 .last_heartbeat_error }')
-            c_stats =global_ts_cache .stats ()
-            j_stats =global_jce_gate .stats ()
-            j_cached =sum (1 for c in CHANNEL_MAP .values ()if c .jce_m3u8_url and now <c .jce_url_hard_expire )
-            info .append (f"JCE 1080p 通道: 协议=iOS-50001, 活跃窗口缓存={j_cached }路, 排队={j_stats ['waiting']}, 冷却剩余={j_stats ['cooldown_rem_ms']}ms")
+            s0_linked =len (s0 .linked_channels )if s0 else 0 
+            s0_fresh =bool (s0 and resolver and resolver .app_session_fresh (s0 ))
+            s0_hb =s0 .heartbeat_count if s0 else 0 
+            s0_guid =s0 .cloud_guid if s0 else '无'
+            s0_hb_err =s0 .last_heartbeat_error if s0 else ''
+            info .append (f"高码率设备状态 ({pool_ch_count } 路共用): {('有效'if s0_fresh else '未就绪')}, 占用={s0_linked }/{links_limit_cfg }, 心跳={s0_hb }, GUID={s0_guid }")
+            if s0_hb_err :
+                info .append (f'Slot 0 心跳日志: {s0_hb_err }')
             if _hsj :
                 _hsj_st =_hsj .status ()
-                info .append (f"华视界扩展线路: {'已启用' if _hsj_st ['enabled'] else '未配置 YSP_HSJ_TOKEN'}, 分组 {_hsj_st ['groups']} 个, 频道 {_hsj_st ['channels']} 路, 无信号隐藏 {_hsj_st ['dead_hidden']} 路, 已屏蔽分组 {_hsj_st ['filtered_groups']} 个/频道 {_hsj_st ['filtered_channels']} 路, 错误={_hsj_st ['last_error'] or '无'}")
+                info .append (f"华视界扩展线路: {'已启用' if _hsj_st ['enabled'] else '未配置 YSP_HSJ_TOKEN'}, 分组 {_hsj_st ['groups']} 个, 频道 {_hsj_st ['channels']} 路, 无信号隐藏 {_hsj_st ['dead_hidden']} 路, 中转模式={_hsj_st .get ('relay_mode','off')}, 已屏蔽分组 {_hsj_st ['filtered_groups']} 个/频道 {_hsj_st ['filtered_channels']} 路, 错误={_hsj_st ['last_error'] or '无'}")
+            c_stats =global_ts_cache .stats ()
             info .append (f"分片内存缓存: 条目={c_stats ['count']}, 占用={c_stats ['size_mb']}MB, 命中率={c_stats ['hit_rate']} (命中:{c_stats ['hits']}/未中:{c_stats ['misses']})")
             info .append ('--- 频道状态列表 ---')
             for ch_meta in global_channel_dir .unique_channels ():
                 slug =ch_meta ['slug']
                 ch =CHANNEL_MAP .get (slug )
                 age ='%ds前'%int (now -ch .last_ok )if ch and ch .last_ok else '从未拉取'
-                source = ch.timeline.source if ch and slug in active_backend_channels else None
+                source = ch.timeline.source if ch else None
                 mode_str = '4K/高码率' if source == 'device' else (source or (ch.mode if ch and ch.last_ok else 'idle'))
                 cooldown_str =''
                 if resolver and resolver .is_channel_in_cooldown (slug ):
@@ -3712,58 +5092,131 @@ class Handler (BaseHTTPRequestHandler ):
             except YsptpError as err :
                 self ._send (400 ,f'{err }\n',head_only =head_only )
                 return 
+            if not _is_allowed_ts_proxy_url (real_url ,resolver ):
+                self ._send (403 ,'forbidden proxy ts url\n',head_only =head_only )
+                return 
             range_header =self .headers .get ('Range')
-            cached_item =global_ts_cache .get (real_url )if not range_header else None 
+            cached_item =global_ts_cache .get (real_url )
             if cached_item is not None :
                 cached_bytes ,cached_headers =cached_item 
-                try :
-                    self .send_response (200 )
-                    for k ,v in cached_headers .items ():
-                        self .send_header (k ,v )
-                    self .send_header ('X-Cache','HIT-RAM')
-                    self .send_header ('Access-Control-Allow-Origin','*')
-                    self .send_header ('Cache-Control','public, max-age=300')
-                    self .end_headers ()
-                    if not head_only :
-                        self .wfile .write (cached_bytes )
-                    return 
-                except (BrokenPipeError ,ConnectionResetError ):
-                    return 
+                total_len =len (cached_bytes )
+                rm =re .match (r'^bytes=(\d+)-(\d*)$',range_header .strip ())if range_header else None 
+                if not range_header :
+                    try :
+                        self .send_response (200 )
+                        has_cl =False 
+                        for k ,v in cached_headers .items ():
+                            if k .lower ()=='content-length':
+                                has_cl =True 
+                            self .send_header (k ,v )
+                        if not has_cl :
+                            self .send_header ('Content-Length',str (total_len ))
+                        self .send_header ('X-Cache','HIT-RAM')
+                        self .send_header ('Access-Control-Allow-Origin','*')
+                        self .send_header ('Cache-Control','public, max-age=300')
+                        self .end_headers ()
+                        if not head_only :
+                            self .wfile .write (cached_bytes )
+                        return 
+                    except ConnectionError :
+                        return 
+                elif rm and total_len >0 :
+                    s_idx =int (rm .group (1 ))
+                    e_idx =int (rm .group (2 ))if rm .group (2 )else (total_len -1 )
+                    e_idx =min (e_idx ,total_len -1 )
+                    if 0 <=s_idx <=e_idx :
+                        slice_bytes =cached_bytes [s_idx :e_idx +1 ]
+                        try :
+                            self .send_response (206 )
+                            self .send_header ('Content-Type',cached_headers .get ('Content-Type','video/mp2t'))
+                            self .send_header ('Accept-Ranges','bytes')
+                            self .send_header ('Content-Range',f'bytes {s_idx }-{e_idx }/{total_len }')
+                            self .send_header ('Content-Length',str (len (slice_bytes )))
+                            self .send_header ('X-Cache','HIT-RAM')
+                            self .send_header ('Access-Control-Allow-Origin','*')
+                            self .send_header ('Cache-Control','public, max-age=300')
+                            self .end_headers ()
+                            if not head_only :
+                                self .wfile .write (slice_bytes )
+                            return 
+                        except ConnectionError :
+                            return 
             try :
                 playback_headers =resolver .playback_headers_for_ts_url (real_url )if resolver else {}
             except YsptpError as err :
                 self ._send (500 ,f'{err }\n',head_only =head_only )
                 return 
+            headers_sent =False 
             try :
-                parts_url =urllib .parse .urlsplit (real_url )
-                host =parts_url .hostname 
-                if not host :
-                    self ._send (400 ,'invalid ts host\n',head_only =head_only )
+                extra ={"Range":header_value_clean (range_header )}if range_header else {}
+                base_headers =_playback_request_headers (playback_headers ,extra )
+                orig_origin =urllib .parse .urlsplit (real_url )[:2 ]
+                req_method ="GET"
+                resp =None 
+                for proxy_try in range (2 ):
+                    current_url =real_url 
+                    resp =None 
+                    try :
+                        for _hop in range (4 ):
+                            cur_parts =urllib .parse .urlsplit (current_url )
+                            cur_host =(cur_parts .hostname or '').lower ()
+                            if cur_parts [:2 ]==orig_origin or live_playback_host_needs_signed_headers (cur_host ):
+                                req_headers =base_headers 
+                            else :
+                                req_headers ={k :v for k ,v in base_headers .items ()if k in ('Accept','Accept-Encoding','Connection','User-Agent','Range')}
+                            resp =open_media (current_url ,req_headers ,method =req_method ,timeout =10 if head_only else 15 )
+                            loc =resp .headers .get ('Location')if resp .status in (301 ,302 ,303 ,307 ,308 )else None 
+                            if loc :
+                                resp .close ()
+                                next_url =urllib .parse .urljoin (current_url ,loc )
+                                if not (_is_allowed_ts_proxy_url (next_url ,resolver )or _is_safe_public_redirect_target (next_url )):
+                                    self ._send (403 ,'forbidden redirect target\n',head_only =head_only )
+                                    return 
+                                current_url =next_url 
+                                resp =None 
+                                continue 
+                            break 
+                        if resp is not None and resp .status in (500 ,502 ,503 ,504 )and proxy_try ==0 :
+                            resp .close ()
+                            time .sleep (0.15 )
+                            continue 
+                        break 
+                    except (OSError ,http .client .HTTPException ):
+                        if proxy_try ==0 :
+                            time .sleep (0.15 )
+                            continue 
+                        raise 
+                if resp is None :
+                    self ._send (502 ,'too many redirects\n',head_only =head_only )
                     return 
-                is_https =(parts_url .scheme =='https')
-                port =parts_url .port or (443 if is_https else 80 )
-                host_header =f'{host }:{parts_url .port }'if parts_url .port else host 
-                target =parts_url .path or '/'
-                if parts_url .query :
-                    target +='?'+parts_url .query 
-                extra ={}
-                if range_header :
-                    extra ['Range']=header_value_clean (range_header )
-                headers =_playback_request_headers (playback_headers ,extra )
-                headers ['Host']=host_header 
-                if is_https :
-                    conn =http .client .HTTPSConnection (host ,port ,timeout =30 ,context =ssl .create_default_context ())
-                else :
-                    conn =http .client .HTTPConnection (host ,port ,timeout =30 )
-                try :
-                    req_method ='HEAD'if head_only else 'GET'
-                    conn .request (req_method ,target ,headers =headers )
-                    resp =conn .getresponse ()
+                with resp :
+                    if resp .status in (401 ,403 ,404 ,410 )and resolver is not None :
+                        resolver .invalidate_ts_url (real_url )
                     resp_headers_to_pass ={}
-                    for k ,v in resp .getheaders ():
+                    for k ,v in resp .headers .items ():
                         kl =k .lower ()
-                        if kl in ('content-type','content-range','accept-ranges','content-length','location'):
+                        if kl in ('content-type','content-range','accept-ranges','content-length'):
                             resp_headers_to_pass [k ]=v 
+                    if head_only and resp .status ==200 and not range_header :
+                        head_buf =bytearray ()
+                        head_over =False 
+                        while True :
+                            chunk =resp .read (262144 )
+                            if not chunk :
+                                break 
+                            if len (head_buf )+len (chunk )<=35 *1024 *1024 :
+                                head_buf .extend (chunk )
+                            else :
+                                head_over =True 
+                                head_buf .clear ()
+                                break 
+                        if not head_over and head_buf :
+                            for hk in list (resp_headers_to_pass .keys ()):
+                                if hk .lower ()=='content-length':
+                                    resp_headers_to_pass .pop (hk ,None )
+                            resp_headers_to_pass ['Content-Length']=str (len (head_buf ))
+                            global_ts_cache .set (real_url ,bytes (head_buf ),resp_headers_to_pass )
+                    headers_sent =True 
                     self .send_response (resp .status )
                     for k ,v in resp_headers_to_pass .items ():
                         self .send_header (k ,v )
@@ -3797,15 +5250,16 @@ class Handler (BaseHTTPRequestHandler ):
                         if resp .status ==200 and not is_oversized and body_buffer :
                             if expected_len is None or len (body_buffer )==expected_len :
                                 global_ts_cache .set (real_url ,bytes (body_buffer ),resp_headers_to_pass )
-                finally :
-                    conn .close ()
-            except (BrokenPipeError ,ConnectionResetError ):
+            except ConnectionError :
                 pass 
             except Exception as e :
-                try :
-                    self .send_error (502 ,f'Upstream CDN error: {e }')
-                except Exception :
-                    pass 
+                if resolver is not None :
+                    resolver .invalidate_ts_url (real_url )
+                if not headers_sent :
+                    try :
+                        self .send_error (502 ,f'Upstream CDN error: {e }')
+                    except Exception :
+                        pass 
             return 
         if path =='/engine_proxy':
             qs =urllib .parse .parse_qs (parts .query )
@@ -3816,92 +5270,136 @@ class Handler (BaseHTTPRequestHandler ):
             if not _is_safe_engine_proxy_url (target ):
                 self ._send (403 ,'forbidden url\n',head_only =head_only )
                 return 
-            try :
-                req =urllib .request .Request (target ,headers ={'User-Agent':UA ,'Accept':'*/*'})
-                with urllib .request .urlopen (req ,timeout =10.0 )as resp :
-                    data =resp .read (35 *1024 *1024 +1 )
-                    if len (data )>35 *1024 *1024 :
-                        self ._send (502 ,'upstream segment too large\n',head_only =head_only )
+            if not head_only :
+                cached_item =global_ts_cache .get (target )
+                if cached_item is not None :
+                    cached_bytes ,cached_headers =cached_item 
+                    self ._send (200 ,cached_bytes ,cached_headers .get ('Content-Type','video/mp2t'),head_only =False )
+                    return 
+            opener =loopback_opener .open if urllib .parse .urlsplit (target ).hostname in ('127.0.0.1','localhost')else urllib .request .urlopen 
+            for attempt in range (2 ):
+                try :
+                    req =urllib .request .Request (target ,headers ={'User-Agent':UA ,'Accept':'*/*'},method ='HEAD'if head_only else 'GET')
+                    with opener (req ,timeout =10.0 )as resp :
+                        ctype =resp .headers .get ('Content-Type','video/mp2t')
+                        if head_only :
+                            extra_h ={}
+                            cl =resp .headers .get ('Content-Length')
+                            if cl :
+                                extra_h ['Content-Length']=cl 
+                            self ._send (resp .status ,b'',ctype ,head_only =True ,extra_headers =extra_h )
+                            return 
+                        data =resp .read (35 *1024 *1024 +1 )
+                        if len (data )>35 *1024 *1024 :
+                            self ._send (502 ,'upstream segment too large\n',head_only =head_only )
+                            return 
+                        if resp .status ==200 and data :
+                            global_ts_cache .set (target ,data ,{'Content-Type':ctype ,'Content-Length':str (len (data ))})
+                        self ._send (resp .status ,data ,ctype ,head_only =head_only )
                         return 
-                    self ._send (resp .status ,data ,resp .headers .get ('Content-Type','video/mp2t'),head_only =head_only )
-            except Exception as e :
-                self ._send (502 ,f'engine proxy error: {e }\n',head_only =head_only )
-            return 
+                except (http .client .HTTPException ,OSError )as e :
+                    if attempt ==0 :
+                        time .sleep (0.2 )
+                        continue 
+                    self ._send (502 ,f'engine proxy error: {e }\n',head_only =head_only )
+                    return 
+                except Exception as e :
+                    self ._send (502 ,f'engine proxy error: {e }\n',head_only =head_only )
+                    return 
         m_hsj =re .match (r'^/(hsj_[0-9a-f]+)\.m3u8$',path )
         if m_hsj :
             if not _hsj or not _hsj .enabled ():
                 self ._send (404 ,'华视界线路未启用（需配置 YSP_HSJ_TOKEN）\n',head_only =head_only )
                 return 
+            hsj_slug =m_hsj .group (1 )
+            host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
+            raw_proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()
+            proto =raw_proto if raw_proto in ('http','https')else 'http'
+            if _hsj .should_relay (hsj_slug ):
+                try :
+                    relayed =_hsj .relay_playlist (hsj_slug ,proto ,host )
+                except Exception :
+                    relayed =None 
+                if relayed :
+                    self ._send (200 ,relayed ,'application/vnd.apple.mpegurl',head_only =head_only ,extra_headers ={'X-YSP-Source':'huashijie-relay'})
+                    return 
             try :
-                target_hsj =_hsj .resolve (m_hsj .group (1 ))
+                target_hsj =_hsj .resolve (hsj_slug )
             except Exception as e :
                 self ._send (502 ,f'华视界线路暂不可用: {e }\n',head_only =head_only )
                 return 
             self ._send (302 ,'' ,'text/plain; charset=utf-8',head_only =head_only ,extra_headers ={'Location':target_hsj ,'X-YSP-Source':'huashijie','Cache-Control':'no-store'})
             return 
+        m_hsj_seg =re .match (r'^/hsj_s/([0-9a-f]{16})\.ts$',path )
+        if m_hsj_seg :
+            if not _hsj or not _hsj .enabled ():
+                self ._send (404 ,'华视界线路未启用（需配置 YSP_HSJ_TOKEN）\n',head_only =head_only )
+                return 
+            seg_bytes =_hsj .relay_segment (m_hsj_seg .group (1 ))
+            if not seg_bytes :
+                self ._send (404 ,'segment not found\n',head_only =head_only )
+                return 
+            self ._send (200 ,seg_bytes ,'video/mp2t',head_only =head_only )
+            return 
         m =re .match (r'^/([\w-]+)\.m3u8$',path )
         if m :
-            self.live_request_started = time.monotonic_ns()
+            global _latest_live_slug ,_last_catchup_at 
+            self.live_request_started = next(_live_request_seq)
             raw_slug =normalize_channel (m .group (1 ))
             canonical =ALIAS_MAP .get (raw_slug ,raw_slug )
             ch =get_channel_instance (canonical )
             if not ch :
                 self ._send (404 ,'未知频道\n',head_only =head_only )
                 return 
+            host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
             proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()or 'http'
             if catchup_times and (canonical in TIMESHIFT_SUPPORTED ):
+                _latest_live_slug ='__catchup__'
+                _last_catchup_at =time .monotonic ()
+                if resolver is not None and isinstance (getattr (resolver ,'state',None ),ResolverState ):
+                    z_lock =getattr (resolver ,'state_lock',None )
+                    if z_lock is not None and hasattr (z_lock ,'__enter__'):
+                        with z_lock :
+                            resolver .state .zap_channel =''
                 start_ts ,end_ts =catchup_times 
                 try :
-                    pl =fetch_jce_catchup_playlist (ch ,start_ts ,end_ts ,cancel_check =lambda :_is_socket_closed (self .connection ))
-                    self ._send (200 ,pl ,'application/vnd.apple.mpegurl',head_only =head_only )
+                    pl =fetch_bk_catchup_playlist (ch ,start_ts ,end_ts ,origin =f'{proto }://{host }')
+                    self ._send (200 ,pl ,'application/vnd.apple.mpegurl',head_only =head_only ,extra_headers ={'X-YSP-Source':'bk-catchup'})
                     return 
-                except JceClientDisconnected :
-                    return
                 except Exception as e :
-                    log (f'[{canonical }] 时移获取失败: {e }，回退直播',min_interval =10.0 )
-            if canonical in active_backend_channels and resolver_ready ()and (resolver is not None ):
-                if not resolver .is_channel_in_cooldown (canonical ):
-                    try :
-                        host =self .headers .get ('Host',f'localhost:{server_port }')
-                        pl =resolver .fetch_channel_playlist (canonical ,host ,proto )
-                        if pl and '#EXTM3U'in pl and ('#EXTINF:' in pl or '#EXT-X-STREAM-INF:' in pl):
-                            self.send_live_playlist(ch, 'device', pl, head_only)
-                            return 
-                    except Exception as e :
-                        with resolver .state_lock :
-                            resolver .state .cache .pop (canonical ,None )
-                            resolver .state .playlist_cache .pop (canonical ,None )
-                            prev =resolver .state .channel_failures .get (canonical )
-                            fail_cnt =(prev [2 ]+1 )if prev else 1 
-                            resolver .state .channel_failures [canonical ]=(now_f64 (),str (e ),fail_cnt )
-                        fail_info =resolver .get_channel_failure_info (canonical )if resolver else None 
-                        fail_cnt =fail_info [2 ]if fail_info else 1 
-                        if fail_cnt <=1 :
-                            cd_sec =15 
-                        elif fail_cnt ==2 :
-                            cd_sec =60 
-                        else :
-                            cd_sec =120 
-                        clean_err =str (e ).strip ()
-                        log (f'[{canonical }] 高码率播放暂时受限 ({clean_err })，平滑回退 1080p (冷却 {cd_sec }s)',min_interval =5.0 )
+                    err_msg =str (e )
+                    status_code =403 if _is_bk_copyright_error (err_msg )else 503
+                    label ='版权限制无法回看'if status_code ==403 else '回看暂不可用'
+                    self ._send (status_code ,f'[{canonical }] {label }: {err_msg }\n',head_only =head_only )
+                    return
+            _latest_live_slug =canonical 
+            if self ._try_device_playlist (canonical ,ch ,host ,proto ,head_only ,bypass_debounce =False ):
+                return 
+            engine_tried =False 
+            if _is_engine_available ():
+                engine_tried =True 
+                upstream_pl =fetch_upstream_engine_playlist (canonical ,host ,proto )
+                if upstream_pl and '#EXTM3U'in upstream_pl and '#EXTINF:'in upstream_pl :
+                    self .send_live_playlist (ch ,'engine',upstream_pl ,head_only )
+                    return 
             now_ts =time .time ()
             ch .last_access =now_ts 
             with ch .lock :
                 cached_pl =ch .last_built_playlist 
                 cached_source = ch.last_built_source
                 cached_age =now_ts -ch .last_built_time 
-                refresh_thread_alive =bool(ch.thread and ch.thread.is_alive())
-                refresh_recent =bool(ch.last_ok and (now_ts - ch.last_ok) <= max(10.0, REFRESH_INTERVAL * 2.5))
-            # 只复用仍在后台持续刷新的新鲜播放列表。
-            # 空闲线程已退出或上游刷新停滞时，不能把旧 m3u8 直接交给首次播放请求；
-            # 否则首次点击拿到过期分片，第二次重试才触发真正拉流。
-            if (cached_pl and cached_age <5.0 and refresh_thread_alive and refresh_recent
-                    and '#EXTM3U' in cached_pl):
+            max_cached_age =4.5 if cached_source =='bk'else 15.0
+            bg_refresh_age =2.5 if cached_source =='bk'else 6.0
+            if cached_pl and cached_age <max_cached_age and ('#EXTM3U'in cached_pl ):
                 self.send_live_playlist(ch, cached_source, cached_pl, head_only, cached=True)
+                if cached_age >bg_refresh_age :
+                    trigger_background_refresh (ch )
                 return 
             ch .register_client (self .connection )
             try :
                 ensure_channel (ch )
+                if cached_pl and cached_source =='bk'and (time .time ()-ch .last_ok )>=max_cached_age :
+                    coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =8.0 )
             finally :
                 ch .unregister_client (self .connection )
             pl =build_playlist (ch ,holdback =True )
@@ -3912,10 +5410,28 @@ class Handler (BaseHTTPRequestHandler ):
                 return 
             if _is_socket_closed (self .connection ):
                 return
-            upstream_pl =fetch_upstream_engine_playlist (canonical ,self .headers .get ('Host',f'localhost:{server_port }'),proto )
-            if upstream_pl and '#EXTM3U'in upstream_pl :
-                self.send_live_playlist(ch, 'engine', upstream_pl, head_only)
+            if not engine_tried and _is_engine_available ():
+                upstream_pl =fetch_upstream_engine_playlist (canonical ,host ,proto )
+                if upstream_pl and '#EXTM3U'in upstream_pl :
+                    self .send_live_playlist (ch ,'engine',upstream_pl ,head_only )
+                    return 
+            if self ._try_device_playlist (canonical ,ch ,host ,proto ,head_only ,bypass_debounce =True ):
                 return 
+            if ch .last_error and not _is_bk_copyright_error (ch .last_error )and bk_playurls is _ORIG_BK_PLAYURLS and bk_refresh is _ORIG_BK_REFRESH :
+                try :
+                    if bk_refresh (ch ,is_foreground =True ,force_timeshift_live =True ):
+                        ch .last_ok =time .time ()
+                        with ch .lock :
+                            t_dead =ch .thread is None or not ch .thread .is_alive ()
+                        if t_dead :
+                            ch .thread =threading .Thread (target =refresh_loop ,args =(ch ,),daemon =True )
+                            ch .thread .start ()
+                        ts_pl =build_playlist (ch ,holdback =True )
+                        if ts_pl and '#EXTM3U'in ts_pl :
+                            self .send_live_playlist (ch ,'bk',ts_pl ,head_only )
+                            return 
+                except Exception as ts_exc :
+                    ch .last_error =('%s: %s'%(type (ts_exc ).__name__ ,ts_exc ))[:120 ]
             self ._send (503 ,'频道 %s 暂无数据 (%s), 请稍后重试\n'%(ch .name ,ch .last_error or '拉取中'),head_only =head_only )
             return 
         self ._send (404 ,'not found\n',head_only =head_only )
@@ -3947,8 +5463,9 @@ def is_port_listening (port :int ,host :str ='127.0.0.1')->bool :
     except Exception :
         return False 
 def start_companion_engine (script_dir :str ,port :int =8787 ):
-    global companion_proc 
+    global companion_proc ,_engine_probe_state 
     if is_port_listening (port ):
+        _engine_probe_state =(True ,time .monotonic ())
         log (f'[引擎] Web WASM 引擎已就绪: 端口 {port } 已处于运行状态')
         return 
     candidates =[
@@ -3965,18 +5482,27 @@ def start_companion_engine (script_dir :str ,port :int =8787 ):
         log ('[引擎] 未找到 ysp-engine.js，Web WASM 伴生引擎未启用')
         return 
     node_bin =shutil .which ('node')
+    if not node_bin and os .name =='nt':
+        win_node =os .path .join (os .environ .get ('ProgramFiles',r'C:\Program Files'),'nodejs','node.exe')
+        if os .path .isfile (win_node ):
+            node_bin =win_node 
     if not node_bin :
         log ('[引擎] 未检测到 node 可执行程序，Web WASM 伴生引擎未启用 (走设备协议/1080p 回退)')
         return 
     try :
         subp =__import__ ('subprocess')
+        env =dict (os .environ )
+        env ['YSP_GATEWAY_PORT']=str (server_port )
+        env ['YSP_CATCHUP_CHANNELS']=','.join (sorted (TIMESHIFT_SUPPORTED ))
         companion_proc =subp .Popen (
             [node_bin ,engine_file ,str (port )],
             stdout =subp .DEVNULL ,
-            stderr =subp .DEVNULL 
+            stderr =subp .DEVNULL ,
+            env =env ,
         )
         for _ in range (30 ):
             if is_port_listening (port ):
+                _engine_probe_state =(True ,time .monotonic ())
                 log (f'[引擎] Web WASM 伴生引擎 (Node.js) 自动启动成功: 端口 {port }')
                 return 
             time .sleep (0.1 )
@@ -4012,7 +5538,7 @@ try :
 except Exception :
     pass 
 def main ():
-    global resolver ,server_port ,engine_port ,global_channel_dir ,global_ts_cache 
+    global resolver ,server_port ,engine_port ,global_channel_dir ,global_ts_cache ,_engine_disabled 
     if os.name == 'nt':
         os.system('') 
     ap =argparse .ArgumentParser (description =f'央视频全频道直播代理（ysp-live {__version__}）')
@@ -4020,20 +5546,22 @@ def main ():
     ap .add_argument ('--bind',default ='0.0.0.0',help ='监听地址 (默认 0.0.0.0)')
     ap .add_argument ('--data-dir',default =os .environ .get ('YSP_DATA_DIR',''),help ='数据持久化目录 (默认由 YSP_DATA_DIR 环境变量或脚本所在目录决定)')
     ap .add_argument ('--cache-mb',type =int ,default =200 ,help ='TS 分片内存缓存大小 (MB, 默认 200)')
-    ap .add_argument ('--no-4k',action ='store_true',help ='不启动设备协议 (仅走 1080p JCE/bkliveinfo)')
+    ap .add_argument ('--no-4k',action ='store_true',help ='不启动设备协议 (仅走 1080p bkliveinfo)')
     ap .add_argument ('--only-4k',action ='store_true',help ='仅 4K/8K 频道走设备协议 (默认全部 26 个高码率频道走设备协议)')
     ap .add_argument ('--links-per-device',type =int ,default =int (os .environ .get ('YSP_LINKS_PER_DEVICE','6')),help ='单设备高码率链接配额上限 (默认 6, 设为 0 关闭主动轮换)')
-    ap .add_argument ('--zap-debounce',type =float ,default =float (os .environ .get ('YSP_ZAP_DEBOUNCE','10.0')),help ='换台防抖秒数: 切台后先出 1080p, 停留超过该秒数才后台请求高码率 (默认 10.0, 设为 0 关闭)')
+    ap .add_argument ('--zap-debounce',type =float ,default =float (os .environ .get ('YSP_ZAP_DEBOUNCE','5.0')),help ='换台防抖秒数: 切台后先出 1080p, 停留超过该秒数才后台请求高码率 (默认 5.0, 设为 0 关闭)')
     ap .add_argument ('--engine-port',type =int ,default =8787 ,help ='Web WASM 引擎端口 (默认 8787)')
     ap .add_argument ('--timeout',type =float ,default =10.0 ,help ='设备协议 HTTP 超时秒数 (默认 10, 注册失败时更快回退 1080p)')
-    ap .add_argument ('--no-engine',action ='store_true',help ='不启动 Web WASM 伴生引擎')
+    ap .add_argument ('--engine',action ='store_true',help ='启用 Web WASM 伴生引擎 (默认关闭; 也可设环境变量 YSP_ENGINE=1)')
+    ap .add_argument ('--no-engine',action ='store_true',help ='不启动 Web WASM 伴生引擎 (默认即关闭, 保留兼容)')
     args =ap .parse_args ()
     server_port =args .port 
     engine_port =args .engine_port 
+    _engine_disabled =bool (args .no_engine )or not (args .engine or os .environ .get ('YSP_ENGINE','').lower ()in ('1','true','yes'))
     if args .cache_mb >0 :
         global_ts_cache =TsSegmentCache (max_mb =args .cache_mb )
     here =os .path .dirname (os .path .abspath (__file__ ))
-    if not args .no_engine :
+    if not _engine_disabled :
         start_companion_engine (here ,engine_port )
     data_dir =args .data_dir or os .environ .get ('YSP_DATA_DIR',here )
     if data_dir and not os .path .exists (data_dir ):
@@ -4049,17 +5577,15 @@ def main ():
         log (f'[系统] 持久化存储目录: {data_dir } (读写权限正常)')
     except OSError as e :
         log (f'[系统] 警告: 持久化目录 {data_dir } 写入受限 ({e })，状态将保持内存模式')
-    _ ,jce_from_disk =init_jce_identity (data_dir )
-    log (f"[系统] JCE 1080p 身份就绪: iOS 50001 ({'已加载持久化状态'if jce_from_disk else '已生成新设备状态'}, 窗口复用 14m)")
     global active_backend_channels 
     only_4k_mode =args .only_4k or (os .environ .get ('YSP_ONLY_4K_DEVICE','').lower ()in ('1','true','yes'))
     links_limit =max (0 ,int (args .links_per_device ))
     if args .no_4k :
         active_backend_channels =set ()
-        log ('[系统] 高码率模式: 已禁用 (--no-4k)，全频道走 1080p JCE/bkliveinfo')
+        log ('[系统] 高码率模式: 已禁用 (--no-4k)，全频道走 1080p bkliveinfo')
     elif only_4k_mode :
         active_backend_channels =set (TRUE_4K_CHANNELS )
-        log ('[系统] 高码率模式: 仅 4K/8K 频道走设备协议 (其余走 1080p JCE/bkliveinfo)')
+        log ('[系统] 高码率模式: 仅 4K/8K 频道走设备协议 (其余走 1080p bkliveinfo)')
     else :
         active_backend_channels =set (BACKEND_CHANNELS )
         log (f'[系统] 高码率模式: 全部 26 个高码率频道走单设备并发池 (1 台设备, 高码率并发上限: {links_limit } 路, 空闲超 {LINK_IDLE_TIMEOUT }s 释放配额, 换台防抖: {float (args .zap_debounce )}s)')
@@ -4081,7 +5607,10 @@ def main ():
         resolver .start_heartbeat ()
         resolver .start_refresh_worker ()
         threading .Thread (target =init_resolver ,daemon =True ,name ='engine-init').start ()
-    srv =ThreadingHTTPServer ((args .bind ,args .port ),Handler )
+    class _GatewayHTTPServer (ThreadingHTTPServer ):
+        daemon_threads =True 
+        request_queue_size =128 
+    srv =_GatewayHTTPServer ((args .bind ,args .port ),Handler )
     if _hsj and _hsj .enabled ():
         threading .Thread (target =_hsj .catalog ,daemon =True ,name ='hsj-catalog').start ()
     channels_count =len (global_channel_dir .unique_channels ())
@@ -4092,15 +5621,17 @@ def main ():
 
     log ('====================================================================')
     log (f'ysp-live {__version__} 启动成功: {channels_count } 个独立频道 (央视 {c_yangshi } 路, 卫视 {c_weishi } 路)')
+    log ('伴生引擎: '+('已关闭 (默认: 设备协议/BK 直连)' if _engine_disabled else '已启用'))
     if _hsj :
-        log ('华视界扩展线路: '+('已启用 (随 /all.m3u 输出, ?hsj=0 可关闭)' if _hsj .enabled () else '未配置 (设置 YSP_HSJ_TOKEN 后启用)'))
+        log ('华视界扩展线路: '+('已启用 (随 /all.m3u 输出, 海外分组独立订阅 /overseas.m3u, ?hsj=0 可关闭)' if _hsj .enabled () else '未配置 (设置 YSP_HSJ_TOKEN 后启用)'))
     log (f'全频道订阅:   http://localhost:{args .port }/all.m3u')
     log (f'系统健康度:   http://localhost:{args .port }/health')
     log (f'实时诊断日志: http://localhost:{args .port }/diag')
     log (f'{RED_BOLD}--------------------------------------------------------------------{RESET}')
     log (f'{RED_BOLD}📢 TMXK 首发与更新{RESET}')
-    log (f'{RED_BOLD}社区：大亨分享 (https://tmxk.pp.ua){RESET}')
+    log (f'{RED_BOLD}社区：大亨分享 ({AUTHOR_COMMUNITY}){RESET}')
     log (f'{RED_BOLD}频道：TMXKの分享 ({AUTHOR_CHANNEL}){RESET}')
+    log (f'{RED_BOLD}项目：https://github.com/tmxk2020/ysp-live{RESET}')
     log (f'{RED_BOLD}⚠️ 其他任何分发渠道均非作者本人！{RESET}')
     log (f'{RED_BOLD}===================================================================={RESET}')
     try :
