@@ -22,7 +22,9 @@ services:
       # 伴生引擎（ysp-engine.js）：央视/卫视快速解析，出列表 0.2~0.4s、单分片 0.1~0.2s
       # 设为 0 则关闭，回落到设备协议/BK 直连（会明显变慢）
       - YSP_ENGINE=${YSP_ENGINE:-1}
-      - NODE_OPTIONS=--max-old-space-size=256 --optimize-for-size
+      # 注意：NODE_OPTIONS 只能放 node 自身参数，--optimize-for-size 是 V8 参数，
+      # 放进 NODE_OPTIONS 会让 node 直接报错退出（伴生引擎启动异常退出）
+      - NODE_OPTIONS=--max-old-space-size=256
       # 华视界扩展线路（港澳台/海外/体育/电影等），填 token 后启用；留空则关闭
       - YSP_HSJ_TOKEN=${YSP_HSJ_TOKEN:-}
       # 海外分组经网关中转（国内直连 302）；off/0 关闭，all/1 全部中转

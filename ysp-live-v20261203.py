@@ -5724,12 +5724,22 @@ def start_companion_engine (script_dir :str ,port :int =8787 ):
         env =dict (os .environ )
         env ['YSP_GATEWAY_PORT']=str (server_port )
         env ['YSP_CATCHUP_CHANNELS']=','.join (sorted (TIMESHIFT_SUPPORTED ))
+        _err_path =os .path .join (__import__ ('tempfile').gettempdir (),'ysp-engine.err.log')
+        try :
+            _err_fp =open (_err_path ,'wb')
+        except Exception :
+            _err_fp =subp .DEVNULL 
         companion_proc =subp .Popen (
             [node_bin ,engine_file ,str (port )],
             stdout =subp .DEVNULL ,
-            stderr =subp .DEVNULL ,
+            stderr =_err_fp ,
             env =env ,
         )
+        if _err_fp is not subp .DEVNULL :
+            try :
+                _err_fp .close ()
+            except Exception :
+                pass 
         for _ in range (30 ):
             if is_port_listening (port ):
                 _engine_probe_state =(True ,time .monotonic ())
@@ -5737,7 +5747,13 @@ def start_companion_engine (script_dir :str ,port :int =8787 ):
                 return 
             time .sleep (0.1 )
         if companion_proc .poll ()is not None :
-            log ('[引擎] 警告: Web WASM 伴生引擎启动异常退出')
+            _err_tail =''
+            try :
+                with open (_err_path ,'rb')as _f :
+                    _err_tail =_f .read ()[-400 :].decode ('utf-8','replace').strip ()
+            except Exception :
+                pass 
+            log ('[引擎] 警告: Web WASM 伴生引擎启动异常退出'+(f' ({_err_tail})'if _err_tail else ''))
             companion_proc =None 
         else :
             log (f'[引擎] Web WASM 伴生引擎已在后台启动 (端口 {port })')
