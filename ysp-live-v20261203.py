@@ -2620,22 +2620,53 @@ def _bk_http_open (url :str ,headers :dict |None =None ,accept :str ='*/*',metho
 _ORIG_BK_HTTP_OPEN =_bk_http_open 
 def _bk_fetch_ts_via_ranges (url :str ,headers :dict |None =None ,timeout :float =6.0 ,initial_buf :bytes =b'',total_len :int |None =None ,max_bytes :int =35 *1024 *1024 ,base_headers =None ):
     buf =bytearray (initial_buf )
-    step_size =1048576 
+    # 实测回看 CDN 对整段 GET 常在 200-500KB 处重置连接，且短时间高频请求会被限流；
+    # 用 512KB Range + 请求间隔，失败时自动减半步长并退避重试
+    step_size =524288 
+    cur_step =step_size 
     out_hdrs =dict (base_headers .items ())if base_headers and hasattr (base_headers ,'items')else {}
-    for _step in range (24 ):
+    retries =0 
+    for _step in range (160 ):
         if total_len is not None and len (buf )>=total_len :
             break 
-        end_b =min (total_len -1 ,len (buf )+step_size -1 )if total_len is not None else (len (buf )+step_size -1 )
+        if _step >0 :
+            time .sleep (0.05 )
+        if len (buf )>max_bytes :
+            raise http .client .HTTPException ('response too large')
+        end_b =min (total_len -1 ,len (buf )+cur_step -1 )if total_len is not None else (len (buf )+cur_step -1 )
         r_spec =f'bytes={len (buf )}-{end_b }'
         try :
             st ,rh ,final_u ,chunk =_bk_http_open (url ,headers ,'*/*','GET',timeout =timeout ,range_header =r_spec ,max_bytes =max_bytes )
+        except urllib .error .HTTPError as e :
+            code =getattr (e ,'code',0 )
+            try :
+                e .close ()
+            except Exception :
+                pass 
+            if code ==416 and buf :
+                total_len =len (buf )
+                break 
+            raise 
         except http .client .IncompleteRead as e :
-            if not e .partial :
+            if e .partial :
+                room =max_bytes -len (buf )
+                if room >0 :
+                    buf .extend (e .partial [:room ])
+                retries =0 
+                continue 
+            retries +=1 
+            if retries >5 :
                 raise 
-            chunk =e .partial 
-            st =206 
-            rh ={}
-            final_u =url 
+            cur_step =max (131072 ,cur_step //2 )
+            time .sleep (0.08 *retries )
+            continue 
+        except (http .client .HTTPException ,OSError ):
+            retries +=1 
+            if retries >5 :
+                raise 
+            cur_step =max (131072 ,cur_step //2 )
+            time .sleep (0.08 *retries )
+            continue 
         if st ==200 and len (buf )==0 :
             return st ,rh ,final_u ,chunk 
         if st !=206 or not chunk :
@@ -2650,10 +2681,40 @@ def _bk_fetch_ts_via_ranges (url :str ,headers :dict |None =None ,timeout :float
                     total_len =int (tot_s )
                     if total_len >max_bytes :
                         raise http .client .HTTPException ('response too large')
+        retries =0 
+        cur_step =step_size 
         buf .extend (chunk )
-        if total_len is None and len (chunk )<step_size :
-            total_len =len (buf )
-            break 
+        if total_len is None and len (chunk )<cur_step :
+            # 服务端未给出总长度且返回不足一个步长：用 1 字节探测确认是否真的到末尾（避免把 CDN 截断当成分片结束）
+            try :
+                pst ,prh ,pfu ,pchunk =_bk_http_open (url ,headers ,'*/*','GET',timeout =timeout ,range_header =f'bytes={len (buf )}-{len (buf )}',max_bytes =max_bytes )
+            except urllib .error .HTTPError as e :
+                code =getattr (e ,'code',0 )
+                try :
+                    e .close ()
+                except Exception :
+                    pass 
+                if code ==416 :
+                    total_len =len (buf )
+                    break 
+                raise 
+            except (http .client .HTTPException ,OSError ):
+                retries +=1 
+                if retries >4 :
+                    raise 
+                time .sleep (0.08 )
+                continue 
+            if pst !=206 or not pchunk :
+                total_len =len (buf )
+                break 
+            if not out_hdrs and hasattr (prh ,'items'):
+                out_hdrs =dict (prh .items ())
+            if total_len is None and hasattr (prh ,'get'):
+                cr =prh .get ('Content-Range')or prh .get ('content-range')or ''
+                if '/'in cr :
+                    tot_s =cr .rsplit ('/',1 )[-1 ].strip ()
+                    if tot_s .isdigit ():
+                        total_len =int (tot_s )
     if total_len is not None and len (buf )<total_len :
         raise http .client .IncompleteRead (bytes (buf ),total_len -len (buf ))
     body =bytes (buf [:total_len ])if total_len is not None else bytes (buf )
@@ -4546,8 +4607,8 @@ class Handler (BaseHTTPRequestHandler ):
                     self ._send (exc .code ,f'BK 视频分片 HTTP {exc .code }\n',head_only =head_only ,extra_headers =extra )
                     return 
             except (http .client .HTTPException ,OSError )as exc :
-                if isinstance (exc ,http .client .IncompleteRead ):
-                    saw_incomplete =True 
+                # 连接重置/截断都说明整段 GET 不可靠，后续尝试改用 Range 分段续传
+                saw_incomplete =True 
                 if attempt <len (targets )-1 :
                     time .sleep (delays [attempt ])
                     continue 
@@ -4828,8 +4889,7 @@ class Handler (BaseHTTPRequestHandler ):
                             break
                 except (http .client .HTTPException ,OSError )as exc :
                     _bk_mark_host_slow (tu )
-                    if isinstance (exc ,http .client .IncompleteRead ):
-                        saw_incomplete =True
+                    saw_incomplete =True
                     last_code =502
                     last_err =f'BK 回看分片读取失败: {type (exc ).__name__ }'
                     can_refresh =True
