@@ -293,17 +293,53 @@ function httpGetBuffer(targetUrl, headers = {}) {
   });
 }
 
+// 缓存解析得到的上游直播地址（playurl），而不是整份播放列表：
+// 上游 m3u8 是约 3 片 / 9 秒的滑动窗口（cctv6 等 YiDong 线路每片 3 秒），
+// 整份列表缓存 30 秒会让播放器反复播放同一批分片。
 const playlistCache = new Map();
+const PLAYURL_TTL_MS = 20000;
+
+function fetchUpstreamM3u8(playurl) {
+  return httpGet(playurl, {
+    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36',
+    'Referer': 'https://www.yangshipin.cn/'
+  });
+}
+
+function rewriteEnginePlaylist(text, playurl) {
+  const lines = text.split('\n');
+  const outLines = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('#')) {
+      outLines.push(trimmed);
+    } else {
+      let fullSegUrl = trimmed;
+      if (!fullSegUrl.startsWith('http://') && !fullSegUrl.startsWith('https://')) {
+        fullSegUrl = new url.URL(trimmed, playurl).toString();
+      }
+      outLines.push('http://127.0.0.1:' + PORT + '/segment?url=' + encodeURIComponent(fullSegUrl));
+    }
+  }
+  return outLines.join('\n') + '\n';
+}
 
 async function resolveChannelLive(slug) {
   const canonical = ALIAS_MAP[slug] || slug;
   const meta = CHANNELS[canonical];
   if (!meta) return null;
 
-  const cached = playlistCache.get(canonical);
   const now = Date.now();
-  if (cached && now - cached.time < 30000) {
-    return cached.playlist;
+  const cached = playlistCache.get(canonical);
+  if (cached && now - cached.time < PLAYURL_TTL_MS) {
+    try {
+      const res = await fetchUpstreamM3u8(cached.playurl);
+      if (res.statusCode === 200 && res.data.includes('#EXTM3U')) {
+        return rewriteEnginePlaylist(res.data, cached.playurl);
+      }
+    } catch (e) { /* 缓存地址失效则重新解析 */ }
+    playlistCache.delete(canonical);
   }
 
   const guid = base36(now) + '_' + randStr(13);
@@ -407,34 +443,15 @@ async function resolveChannelLive(slug) {
     playurl += liveJson.data.extended_param;
   }
 
-  const m3u8Res = await httpGet(playurl, {
-    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36',
-    'Referer': 'https://www.yangshipin.cn/'
-  });
+  playlistCache.set(canonical, { playurl, time: Date.now() });
+
+  const m3u8Res = await fetchUpstreamM3u8(playurl);
 
   if (m3u8Res.statusCode !== 200 || !m3u8Res.data.includes('#EXTM3U')) {
     throw new Error('invalid upstream m3u8');
   }
 
-  const lines = m3u8Res.data.split('\n');
-  const outLines = [];
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    if (trimmed.startsWith('#')) {
-      outLines.push(trimmed);
-    } else {
-      let fullSegUrl = trimmed;
-      if (!fullSegUrl.startsWith('http://') && !fullSegUrl.startsWith('https://')) {
-        fullSegUrl = new url.URL(trimmed, playurl).toString();
-      }
-      outLines.push('http://127.0.0.1:' + PORT + '/segment?url=' + encodeURIComponent(fullSegUrl));
-    }
-  }
-
-  const finalPlaylist = outLines.join('\n') + '\n';
-  playlistCache.set(canonical, { playlist: finalPlaylist, time: now });
-  return finalPlaylist;
+  return rewriteEnginePlaylist(m3u8Res.data, playurl);
 }
 
 const server = http.createServer(async (req, res) => {

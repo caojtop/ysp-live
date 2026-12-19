@@ -38,7 +38,7 @@ try :
     from providers import huashijie as _hsj 
 except Exception :
     _hsj =None 
-__version__ = '20261128'
+__version__ = '20261129'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
