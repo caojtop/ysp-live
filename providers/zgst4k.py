@@ -12,8 +12,8 @@
 - 浙江卫视 4K 上游为 RTMP，自动改用公开 HLS 线路；
 - 辽宁卫视 4K 上游仅 RTMP，由本机 ffmpeg 转封装为 HLS 后下发；
 - 广东卫视4K 上游 CDN 校验 UA，使用 aliplayer UA 即可正常播放；
-- 江西卫视4K 上游 CDN 对直连请求返回 403（多种 UA/Referer 均无效，疑为 IP 白名单），
-  仍保留在列表中，失败时由网关返回 502；
+- 江西卫视4K 上游 CDN 同时校验 UA 与 Referer：UA 需为 AliPlayer 格式（aliplayer(appv=...)），
+  Referer 需含 chinaaudiovisual.cn（接口地址来源的请求已自动携带），满足后即可正常播放；
 - 同频道多线路：浙江/江苏/贵州/深圳（各 2 条）在订阅中以相同频道名重复列出多条线路
   （路由 /<slug>_alt.m3u8），只收录 4K 及以上线路；湖南上游（中国视听/芒果TV）与 fz、
   固定路径均为同一路 mgtv 流，重复线路无意义，已只保留主线路；
@@ -68,9 +68,13 @@ UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
       'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36')
 API_UA = 'okhttp/3.11.0'
 API_REFERER = 'https://api.chinaaudiovisual.cn/'
-# 个别上游 CDN 校验 UA：广东卫视4K 需 aliplayer，否则 403
+# 个别上游 CDN 校验 UA：广东卫视4K 需 aliplayer，否则 403；
+# 江西卫视4K 需完整 AliPlayer UA 且 Referer 含 chinaaudiovisual.cn，否则 403
+ALIPLAYER_UA = ('aliplayer(appv=1.1.4&av=7.2.0&av2=7.2.0&os=android&ov=7.1.1'
+                '&dm=sdk_google_phone_armv7)')
 UA_OVERRIDE = {
     'chinaaudiovisual.gdtv.cn': 'aliplayer',
+    'play4k-live-hls.jxtvcn.com.cn': ALIPLAYER_UA,
 }
 FETCH_TIMEOUT = 12.0
 PLAYLIST_MAX_BYTES = 2 * 1024 * 1024
