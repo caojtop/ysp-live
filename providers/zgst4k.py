@@ -1,25 +1,28 @@
-"""超高清（4K/8K）卫视 provider —— 14 路卫视 4K 超高清频道。
+"""超高清（4K/8K）卫视 provider —— 13 路卫视 4K 超高清频道（均 4K 及以上）。
 
 数据源：中国视听 App「超高清频道」列表接口（POST getColumnAllList, columnId=350），
-每次刷新返回 14 路带新鲜签名的直播地址（播放地址约 1 小时有效），本模块在网关内
+每次刷新返回带新鲜签名的直播地址（播放地址约 1 小时有效），本模块在网关内
 本地生成请求校验并缓存结果，按需刷新，不依赖任何外部设备。
 
-14 路中：
-- 10 路为 HTTP(S) HLS（北京/天津/东方/江苏/山东/湖南/重庆/四川/贵州/深圳）；
-- 浙江卫视 4K 在上游是 RTMP，自动改用其公开 HLS 备用线路；
+线路说明：
+- 河北卫视 4K 使用官方静态 4K 源（试播流，无 token）；
+- 浙江卫视 4K 上游为 RTMP，自动改用公开 HLS 线路；
 - 辽宁卫视 4K 上游仅 RTMP，由本机 ffmpeg 转封装为 HLS 后下发；
 - 江西/广东两路 CDN 对直连请求返回 403，仍保留在列表中，失败时由网关返回 502；
-- 湖南/浙江/东方/江苏 4 路同时接入用户提供的第三方备用线路，主线路失败自动切换，
-  并以「同频道多线路」形式在订阅中额外列出（路由 /<slug>_alt.m3u8）。
+- 同频道多线路：湖南（3 条）、浙江/江苏/贵州/深圳（各 2 条）在订阅中以相同频道名
+  重复列出多条线路（路由 /<slug>_alt.m3u8、/<slug>_alt2.m3u8），只收录 4K 及以上线路；
+- 天津/四川官方源仅 1080p，已从超高清分组移出（原卫视分组不受影响）；东方 1080p
+  备用线路也已移除。
 
 对外接口（供主程序调用）：
     GROUP                         分组名 "超高清"
-    channel_list()                -> [{'slug','name','base'} ...] 14 路卫视 4K
+    channel_list()                -> [{'slug','name','base'} ...] 13 路卫视 4K
     is_channel(slug)              -> bool
-    alt_channel_list()            -> [{'slug','channel','name'} ...] 备用线路条目
+    alt_lines(slug)               -> ['<slug>_alt', ...] 同频道其它线路路由
+    alt_channel_list()            -> [{'slug','channel','name'} ...] 所有多线路条目
     is_alt_channel(slug)          -> bool
     relay_playlist(slug, proto, host) -> str  重写后的 m3u8（分片/子列表指向网关）
-    relay_playlist_alt(slug, proto, host) -> str  备用线路 m3u8
+    relay_playlist_alt(slug, proto, host) -> str  同频道其它线路 m3u8
     relay_playlist_token(token, proto, host) -> str  子播放列表中转
     relay_segment(token, range_header=None)  -> (status, ctype, bytes, headers) | None
     restream_segment(slug, name)  -> bytes | None  ffmpeg 转封装分片
@@ -64,26 +67,35 @@ TOKEN_TTL = 900.0
 TOKEN_MAX = 20000
 PLAYLIST_CACHE_TTL = 0.8
 
-# 用户提供的第三方 4K 线路（同频备用线路）
+# 主线路失败时自动切换的同频道 4K 线路（均为真 4K）
 FZ_ALT = {
     'hnws4k': ['http://45.192.97.170:8880/play/20.m3u8'],
-    'zjws4k': ['http://45.192.97.170:8880/play/6561.m3u8',
-               'http://ali-xwl.cztv.com/live/channel4k2160p.m3u8'],
-    'dfws4k': ['http://45.192.97.170:8880/play/10115.m3u8'],
+    'zjws4k': ['http://ali-xwl.cztv.com/live/channel4k2160p.m3u8',
+               'http://45.192.97.170:8880/play/6561.m3u8'],
     'jsws4k': ['http://45.192.97.170:8880/play/10116.m3u8'],
 }
-# 订阅中以同频道多线路条目输出的备用线路（每频道取用户提供线路的首条）
-ALT_SLUGS = {
-    'hnws4k': 'hnws4k_alt',
-    'zjws4k': 'zjws4k_alt',
-    'dfws4k': 'dfws4k_alt',
-    'jsws4k': 'jsws4k_alt',
+# 官方静态 4K 源（无需 token，作为主线路候选/兜底）
+PRIMARY_STATIC = {
+    'hebws4k': ['https://event.pull.hebtv.com/live/live101.m3u8'],
+}
+# 订阅中的同频道多线路条目：频道 -> 线路地址列表
+# 对应路由 <slug>_alt.m3u8、<slug>_alt2.m3u8 ...（订阅里频道名保持一致）
+ALT_LINES = {
+    'hnws4k': [
+        'http://45.192.97.170:8880/play/20.m3u8',
+        'http://hlsal-ldvt.qing.mgtv.com/nn_live/nn_x64/'
+        'dWlwPTEyNy4wLjAuMSZ1aWQ9cWluZy1jbXMmbm5fdGltZXpvbmU9OCZjZG5leF9pZD1hbF9obHNfbGR2dCZ1dWlkPTliODY4NmU5ZTM2YzYwMmMmZT02OTE0NjA0JnY9MSZpZD1ITldTWkdTVCZzPTcwN2RiYTc2YzJjNmJmMTQ4MmUyZGYzOWU2NWM3YWFi/'
+        'HNWSZGST.m3u8',
+    ],
+    'zjws4k': ['http://45.192.97.170:8880/play/6561.m3u8'],
+    'jsws4k': ['http://45.192.97.170:8880/play/10116.m3u8'],
+    'gzws4k': ['https://gc6b9g2jvpee.gzstv.com/live/20261203zbtest_4K.m3u8'],
+    'szws4k': ['http://livepull-tcyzb.sztv.com.cn/4KBack.m3u8'],
 }
 
-# 顺序与「中国视听」超高清列表一致
+# 顺序与中国视听超高清列表一致（天津/四川源仅 1080p，不列入；河北为官方静态 4K 源）
 CHANNELS = [
     {'slug': 'bjws4k', 'name': '北京卫视4K', 'base': 'bjws', 'key': '北京卫视'},
-    {'slug': 'tjws4k', 'name': '天津卫视4K', 'base': 'tjws', 'key': '天津卫视'},
     {'slug': 'lnws4k', 'name': '辽宁卫视4K', 'base': 'lnws', 'key': '辽宁卫视'},
     {'slug': 'dfws4k', 'name': '东方卫视4K', 'base': 'dfws', 'key': '东方卫视'},
     {'slug': 'jsws4k', 'name': '江苏卫视4K', 'base': 'jsws', 'key': '江苏卫视'},
@@ -93,11 +105,25 @@ CHANNELS = [
     {'slug': 'hnws4k', 'name': '湖南卫视4K', 'base': 'hnws', 'key': '湖南卫视'},
     {'slug': 'gdws4k', 'name': '广东卫视4K', 'base': 'gdws', 'key': '广东卫视'},
     {'slug': 'cqws4k', 'name': '重庆卫视4K', 'base': 'cqws', 'key': '重庆卫视'},
-    {'slug': 'scws4k', 'name': '四川卫视4K', 'base': 'scws', 'key': '四川卫视'},
     {'slug': 'gzws4k', 'name': '贵州卫视4K', 'base': 'gzws', 'key': '贵州卫视'},
     {'slug': 'szws4k', 'name': '深圳卫视4K', 'base': 'szws', 'key': '深圳卫视'},
+    {'slug': 'hebws4k', 'name': '河北卫视4K', 'base': 'hebws', 'key': '河北卫视'},
 ]
 CHANNEL_BY_SLUG = {c['slug']: c for c in CHANNELS}
+
+
+def _alt_slug(channel, index):
+    return channel + ('_alt' if index == 0 else '_alt%d' % (index + 1))
+
+
+ALT_ROUTES = {}
+ALT_BY_CHANNEL = {}
+for _channel, _urls in ALT_LINES.items():
+    ALT_BY_CHANNEL[_channel] = []
+    for _idx, _url in enumerate(_urls):
+        _route = _alt_slug(_channel, _idx)
+        ALT_ROUTES[_route] = (_channel, _url)
+        ALT_BY_CHANNEL[_channel].append(_route)
 
 RESTREAM_MAX_AGE = 2400.0   # RTMP 地址约 1 小时有效，40 分钟后主动换新地址重启
 RESTREAM_START_TIMEOUT = 15.0
@@ -466,36 +492,45 @@ def is_channel(slug):
     return slug in CHANNEL_BY_SLUG
 
 
-ALT_CHANNEL_BY_SLUG = {v: k for k, v in ALT_SLUGS.items()}
+ALT_CHANNEL_BY_SLUG = {route: info[0] for route, info in ALT_ROUTES.items()}
+
+
+def alt_lines(slug):
+    return list(ALT_BY_CHANNEL.get(slug, []))
 
 
 def alt_channel_list():
     out = []
-    for channel, slug in ALT_SLUGS.items():
-        ch = CHANNEL_BY_SLUG.get(channel)
-        if not ch or not (FZ_ALT.get(channel) or []):
-            continue
-        out.append({'slug': slug, 'channel': channel, 'name': ch['name']})
+    for ch in CHANNELS:
+        for route in ALT_BY_CHANNEL.get(ch['slug'], []):
+            out.append({'slug': route, 'channel': ch['slug'], 'name': ch['name']})
     return out
 
 
 def is_alt_channel(slug):
-    return slug in ALT_CHANNEL_BY_SLUG
+    return slug in ALT_ROUTES
 
 
 def _candidates(slug):
-    """返回 [(url, headers, is_rtmp, from_api)]：HLS 线路优先，RTMP 转封装最后兜底。"""
-    api = _ensure_api()
+    """返回 [(url, headers, is_rtmp, source)]：HLS 线路优先，RTMP 转封装最后兜底。"""
+    api = {}
+    try:
+        api = _ensure_api()
+    except Exception:
+        if not PRIMARY_STATIC.get(slug):
+            raise
     http_cands = []
     rtmp_cands = []
     api_url = api.get(slug) or ''
     if api_url:
         if api_url.startswith(('http://', 'https://')):
-            http_cands.append((api_url, _headers_for(api_url, True), False, True))
+            http_cands.append((api_url, _headers_for(api_url, True), False, 'zgst4k'))
         elif api_url.startswith('rtmp://'):
-            rtmp_cands.append((api_url, {}, True, True))
+            rtmp_cands.append((api_url, {}, True, 'zgst4k-rtmp'))
+    for static_url in PRIMARY_STATIC.get(slug, []):
+        http_cands.append((static_url, _headers_for(static_url, False), False, 'zgst4k-static'))
     for alt in FZ_ALT.get(slug, []):
-        http_cands.append((alt, _headers_for(alt, False), False, False))
+        http_cands.append((alt, _headers_for(alt, False), False, 'zgst4k-alt'))
     return http_cands + rtmp_cands
 
 
@@ -513,15 +548,13 @@ def relay_playlist(slug, proto, host):
     candidates = _candidates(slug)
     if not candidates:
         raise ZgstError('暂无可用上游地址')
-    for url, headers, is_rtmp, from_api in candidates:
+    for url, headers, is_rtmp, source in candidates:
         try:
             if is_rtmp:
                 text = _restream_playlist(slug, url, proto, host)
-                source = 'zgst4k-rtmp'
             else:
                 upstream, final_url = _fetch_playlist(url, headers)
                 text = _rewrite_playlist(upstream, final_url, headers, proto, host)
-                source = 'zgst4k' if from_api else 'zgst4k-alt'
             with _lock:
                 if len(_pl_cache) > 256:
                     _pl_cache.clear()
@@ -540,14 +573,11 @@ def relay_playlist(slug, proto, host):
 
 
 def relay_playlist_alt(alt_slug, proto, host):
-    """备用线路条目（/<slug>_alt.m3u8）：只走用户提供的对应第三方线路。"""
-    channel = ALT_CHANNEL_BY_SLUG.get(alt_slug)
-    if not channel:
+    """同频道其它线路（/<slug>_alt.m3u8、/<slug>_alt2.m3u8 ...）：只走该条固定线路。"""
+    entry = ALT_ROUTES.get(alt_slug)
+    if not entry:
         raise ZgstError('未知备用线路')
-    urls = FZ_ALT.get(channel) or []
-    if not urls:
-        raise ZgstError('暂无备用线路')
-    url = urls[0]
+    _channel, url = entry
     key = (alt_slug, proto, host)
     now = time.time()
     with _lock:

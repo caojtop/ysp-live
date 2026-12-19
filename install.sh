@@ -231,7 +231,7 @@ do_purge() {
     read answer
     [ "$answer" = "DELETE" ] || { say "已取消操作。"; return 0; }
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-    docker image rm "ysp-live:20261219b-TMXK" >/dev/null 2>&1 || true
+    docker image rm "ysp-live:20261219c-TMXK" >/dev/null 2>&1 || true
     docker image rm "ysp-live:20261203-TMXK" >/dev/null 2>&1 || true
     docker image rm "ysp-live:20261129-TMXK" >/dev/null 2>&1 || true
     docker image rm "ysp-live:20261128-TMXK" >/dev/null 2>&1 || true

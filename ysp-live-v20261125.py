@@ -42,7 +42,7 @@ try :
     from providers import zgst4k as _zgst4k 
 except Exception :
     _zgst4k =None 
-__version__ = '20261219b'
+__version__ = '20261219c'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2820,7 +2820,7 @@ def huashijie_m3u_lines (proto :str ,host :str ,group_filter =None ,overseas_onl
 
 
 def zgst4k_m3u_lines (proto :str ,host :str )->list [str ]:
-    """超高清分组（卫视之后）：3 路央视 4K/8K（复用现有线路）+ 14 路卫视 4K。"""
+    """超高清分组（卫视之后）：3 路央视 4K/8K（复用现有线路）+ 卫视 4K（含同频道多线路）。"""
     if not _zgst4k :
         return []
     out =[]
@@ -2836,20 +2836,15 @@ def zgst4k_m3u_lines (proto :str ,host :str )->list [str ]:
             attrs +=' catchup="append" catchup-days="7" catchup-source="?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"'
         out .append (f'#EXTINF:-1{attrs },{meta ["name"]}')
         out .append (f'{proto }://{host }/{slug }.m3u8')
-    alt_by_channel = {a ['channel']:a for a in _zgst4k .alt_channel_list ()}
     for ch in _zgst4k .channel_list ():
         base_meta =global_channel_dir .get_meta (ch ['base'])
         tid =base_meta ['tvg_id']if base_meta else ch ['base'].upper ()
         name =ch ['name']
         logo =f'{proto }://{host }/logos/{ch ["slug"]}.png'
         attrs =f' tvg-id="{tid }" tvg-name="{name }" tvg-logo="{logo }" group-title="超高清"'
-        out .append (f'#EXTINF:-1{attrs },{name }')
-        out .append (f'{proto }://{host }/{ch ["slug"]}.m3u8')
-        alt =alt_by_channel .get (ch ['slug'])
-        if alt :
-            alt_name =f'{name }（线路2）'
-            out .append (f'#EXTINF:-1{attrs },{alt_name }')
-            out .append (f'{proto }://{host }/{alt ["slug"]}.m3u8')
+        for line_slug in [ch ['slug']]+_zgst4k .alt_lines (ch ['slug']):
+            out .append (f'#EXTINF:-1{attrs },{name }')
+            out .append (f'{proto }://{host }/{line_slug }.m3u8')
     return out 
 
 
@@ -3838,7 +3833,7 @@ class Handler (BaseHTTPRequestHandler ):
                 info .append (f"华视界扩展线路: {'已启用' if _hsj_st ['enabled'] else '未配置 YSP_HSJ_TOKEN'}, 分组 {_hsj_st ['groups']} 个, 频道 {_hsj_st ['channels']} 路, 无信号隐藏 {_hsj_st ['dead_hidden']} 路, 台标 {_hsj_st .get ('logo_matched',0)} 路, 节目单 {_hsj_st .get ('epg_matched',0)} 路, 中转模式={_hsj_st .get ('relay_mode','off')}, 已屏蔽分组 {_hsj_st ['filtered_groups']} 个/频道 {_hsj_st ['filtered_channels']} 路, 错误={_hsj_st ['last_error'] or '无'}")
             if _zgst4k :
                 _zg_st =_zgst4k .status ()
-                info .append (f"超高清分组: 卫视 4K {_zg_st ['channels']} 路 + 央视 4K/8K 3 路, 备用线路 {len (_zgst4k .alt_channel_list ())} 条, 上游地址={'正常' if _zg_st ['api_ok'] else '未就绪'}(缓存 {_zg_st ['api_age']}s), 近 2 分钟成功 {_zg_st ['recent_ok']} 路/失败 {_zg_st ['recent_err']} 路, RTMP 转封装 {_zg_st ['restream']} 路, 错误={_zg_st ['api_error'] or '无'}")
+                info .append (f"超高清分组: 卫视 4K {_zg_st ['channels']} 路 + 央视 4K/8K 3 路, 同频道多线路 {len (_zgst4k .alt_channel_list ())} 条, 上游地址={'正常' if _zg_st ['api_ok'] else '未就绪'}(缓存 {_zg_st ['api_age']}s), 近 2 分钟成功 {_zg_st ['recent_ok']} 路/失败 {_zg_st ['recent_err']} 路, RTMP 转封装 {_zg_st ['restream']} 路, 错误={_zg_st ['api_error'] or '无'}")
             info .append (f"分片内存缓存: 条目={c_stats ['count']}, 占用={c_stats ['size_mb']}MB, 命中率={c_stats ['hit_rate']} (命中:{c_stats ['hits']}/未中:{c_stats ['misses']})")
             info .append ('--- 频道状态列表 ---')
             for ch_meta in global_channel_dir .unique_channels ():
@@ -4354,7 +4349,7 @@ def main ():
     if _hsj :
         log ('华视界扩展线路: '+('已启用 (随 /all.m3u 输出, 海外分组独立订阅 /overseas.m3u, ?hsj=0 可关闭)' if _hsj .enabled () else '未配置 (设置 YSP_HSJ_TOKEN 后启用)'))
     if _zgst4k :
-        log ('超高清分组: 已启用 (随 /all.m3u 输出在卫视之后, 央视 4K/8K 3 路 + 卫视 4K 14 路 + 备用线路 4 条, ?group=超高清 可单独订阅)')
+        log (f'超高清分组: 已启用 (随 /all.m3u 输出在卫视之后, 央视 4K/8K 3 路 + 卫视 4K {len (_zgst4k .channel_list ())} 路 + 同频道多线路 {len (_zgst4k .alt_channel_list ())} 条, ?group=超高清 可单独订阅)')
     log (f'全频道订阅:   http://localhost:{args .port }/all.m3u')
     log (f'系统健康度:   http://localhost:{args .port }/health')
     log (f'实时诊断日志: http://localhost:{args .port }/diag')
