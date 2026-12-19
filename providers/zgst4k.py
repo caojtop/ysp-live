@@ -9,8 +9,9 @@
 - 浙江卫视 4K 上游为 RTMP，自动改用公开 HLS 线路；
 - 辽宁卫视 4K 上游仅 RTMP，由本机 ffmpeg 转封装为 HLS 后下发；
 - 江西/广东两路 CDN 对直连请求返回 403，仍保留在列表中，失败时由网关返回 502；
-- 同频道多线路：湖南（3 条）、浙江/江苏/贵州/深圳（各 2 条）在订阅中以相同频道名
-  重复列出多条线路（路由 /<slug>_alt.m3u8、/<slug>_alt2.m3u8），只收录 4K 及以上线路；
+- 同频道多线路：浙江/江苏/贵州/深圳（各 2 条）在订阅中以相同频道名重复列出多条线路
+  （路由 /<slug>_alt.m3u8），只收录 4K 及以上线路；湖南上游（中国视听/芒果TV）与 fz、
+  固定路径均为同一路 mgtv 流，重复线路无意义，已只保留主线路；
 - 天津/四川官方源仅 1080p，已从超高清分组移出（原卫视分组不受影响）；东方 1080p
   备用线路也已移除。
 
@@ -69,7 +70,6 @@ PLAYLIST_CACHE_TTL = 0.8
 
 # 主线路失败时自动切换的同频道 4K 线路（均为真 4K）
 FZ_ALT = {
-    'hnws4k': ['http://45.192.97.170:8880/play/20.m3u8'],
     'zjws4k': ['http://ali-xwl.cztv.com/live/channel4k2160p.m3u8',
                'http://45.192.97.170:8880/play/6561.m3u8'],
     'jsws4k': ['http://45.192.97.170:8880/play/10116.m3u8'],
@@ -81,12 +81,6 @@ PRIMARY_STATIC = {
 # 订阅中的同频道多线路条目：频道 -> 线路地址列表
 # 对应路由 <slug>_alt.m3u8、<slug>_alt2.m3u8 ...（订阅里频道名保持一致）
 ALT_LINES = {
-    'hnws4k': [
-        'http://45.192.97.170:8880/play/20.m3u8',
-        'http://hlsal-ldvt.qing.mgtv.com/nn_live/nn_x64/'
-        'dWlwPTEyNy4wLjAuMSZ1aWQ9cWluZy1jbXMmbm5fdGltZXpvbmU9OCZjZG5leF9pZD1hbF9obHNfbGR2dCZ1dWlkPTliODY4NmU5ZTM2YzYwMmMmZT02OTE0NjA0JnY9MSZpZD1ITldTWkdTVCZzPTcwN2RiYTc2YzJjNmJmMTQ4MmUyZGYzOWU2NWM3YWFi/'
-        'HNWSZGST.m3u8',
-    ],
     'zjws4k': ['http://45.192.97.170:8880/play/6561.m3u8'],
     'jsws4k': ['http://45.192.97.170:8880/play/10116.m3u8'],
     'gzws4k': ['https://gc6b9g2jvpee.gzstv.com/live/20261203zbtest_4K.m3u8'],

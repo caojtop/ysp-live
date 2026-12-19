@@ -42,7 +42,7 @@ try :
     from providers import zgst4k as _zgst4k 
 except Exception :
     _zgst4k =None 
-__version__ = '20261219d'
+__version__ = '20261219e'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
