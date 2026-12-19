@@ -38,7 +38,11 @@ try :
     from providers import huashijie as _hsj 
 except Exception :
     _hsj =None 
-__version__ = '20261129'
+try :
+    from providers import zgst4k as _zgst4k 
+except Exception :
+    _zgst4k =None 
+__version__ = '20261219'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -2815,6 +2819,34 @@ def huashijie_m3u_lines (proto :str ,host :str ,group_filter =None ,overseas_onl
     return out 
 
 
+def zgst4k_m3u_lines (proto :str ,host :str )->list [str ]:
+    """超高清分组（卫视之后）：3 路央视 4K/8K（复用现有线路）+ 14 路卫视 4K。"""
+    if not _zgst4k :
+        return []
+    out =[]
+    for slug in ('cctv4k','cctv164k','cctv8k'):
+        meta =global_channel_dir .get_meta (slug )
+        if not meta :
+            continue 
+        logo =meta ['logo']
+        if logo .startswith ('/'):
+            logo =f'{proto }://{host }{logo }'
+        attrs =f' tvg-id="{meta ["tvg_id"]}" tvg-name="{meta ["name"]}" tvg-logo="{logo }" group-title="超高清"'
+        if slug in TIMESHIFT_SUPPORTED :
+            attrs +=' catchup="append" catchup-days="7" catchup-source="?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"'
+        out .append (f'#EXTINF:-1{attrs },{meta ["name"]}')
+        out .append (f'{proto }://{host }/{slug }.m3u8')
+    for ch in _zgst4k .channel_list ():
+        base_meta =global_channel_dir .get_meta (ch ['base'])
+        tid =base_meta ['tvg_id']if base_meta else ch ['base'].upper ()
+        name =ch ['name']
+        logo =f'{proto }://{host }/logos/{ch ["base"]}.png'
+        attrs =f' tvg-id="{tid }" tvg-name="{name }" tvg-logo="{logo }" group-title="超高清"'
+        out .append (f'#EXTINF:-1{attrs },{name }')
+        out .append (f'{proto }://{host }/{ch ["slug"]}.m3u8')
+    return out 
+
+
 def build_m3u_header (proto :str ,host :str ,with_hsj_epg :bool =False )->str :
     url_tvg ='https://epg.zsdc.eu.org/t.xml.gz,https://epg.pw/xmltv/epg_CN.xml.gz'
     x_tvg ='https://epg.zsdc.eu.org/t.xml.gz'
@@ -3709,7 +3741,8 @@ class Handler (BaseHTTPRequestHandler ):
             "channels":len (global_channel_dir .unique_channels ()),
             "ts_cache":cache_info ,
             "huashijie":(_hsj .status ()if _hsj else {"provider":"huashijie","enabled":False}),
-            "routes":["/","/all.m3u","/overseas.m3u","/diag","/health","/<channel>.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/proxy.ts"]
+            "zgst4k":(_zgst4k .status ()if _zgst4k else {"provider":"zgst4k","channels":0}),
+            "routes":["/","/all.m3u","/overseas.m3u","/diag","/health","/<channel>.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts"]
             }
             self ._send (200 ,json .dumps (health_data ,ensure_ascii =False ,indent =2 ),'application/json; charset=utf-8',head_only =head_only )
             return 
@@ -3747,6 +3780,8 @@ class Handler (BaseHTTPRequestHandler ):
                     attrs +=' catchup="append" catchup-days="7" catchup-source="?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"'
                 lines .append (f'#EXTINF:-1{attrs },{name }')
                 lines .append (f'{proto }://{host }/{slug }.m3u8')
+            if not only_4k and (not target_group or target_group in '超高清'):
+                lines .extend (zgst4k_m3u_lines (proto ,host ))
             if include_hsj :
                 lines .extend (huashijie_m3u_lines (proto ,host ,target_group ))
             self ._send (200 ,'\n'.join (lines )+'\n','application/vnd.apple.mpegurl',head_only =head_only )
@@ -3795,6 +3830,9 @@ class Handler (BaseHTTPRequestHandler ):
             if _hsj :
                 _hsj_st =_hsj .status ()
                 info .append (f"华视界扩展线路: {'已启用' if _hsj_st ['enabled'] else '未配置 YSP_HSJ_TOKEN'}, 分组 {_hsj_st ['groups']} 个, 频道 {_hsj_st ['channels']} 路, 无信号隐藏 {_hsj_st ['dead_hidden']} 路, 台标 {_hsj_st .get ('logo_matched',0)} 路, 节目单 {_hsj_st .get ('epg_matched',0)} 路, 中转模式={_hsj_st .get ('relay_mode','off')}, 已屏蔽分组 {_hsj_st ['filtered_groups']} 个/频道 {_hsj_st ['filtered_channels']} 路, 错误={_hsj_st ['last_error'] or '无'}")
+            if _zgst4k :
+                _zg_st =_zgst4k .status ()
+                info .append (f"超高清分组: 卫视 4K {_zg_st ['channels']} 路 + 央视 4K/8K 3 路, 上游地址={'正常' if _zg_st ['api_ok'] else '未就绪'}(缓存 {_zg_st ['api_age']}s), 近 2 分钟成功 {_zg_st ['recent_ok']} 路/失败 {_zg_st ['recent_err']} 路, RTMP 转封装 {_zg_st ['restream']} 路, 错误={_zg_st ['api_error'] or '无'}")
             info .append (f"分片内存缓存: 条目={c_stats ['count']}, 占用={c_stats ['size_mb']}MB, 命中率={c_stats ['hit_rate']} (命中:{c_stats ['hits']}/未中:{c_stats ['misses']})")
             info .append ('--- 频道状态列表 ---')
             for ch_meta in global_channel_dir .unique_channels ():
@@ -3943,6 +3981,45 @@ class Handler (BaseHTTPRequestHandler ):
             except Exception as e :
                 self ._send (502 ,f'engine proxy error: {e }\n',head_only =head_only )
             return 
+        m_zg_p =re .match (r'^/zgst4k_p/([0-9a-f]{16})\.m3u8$',path )
+        if m_zg_p :
+            if not _zgst4k :
+                self ._send (404 ,'超高清线路未启用\n',head_only =head_only )
+                return 
+            host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
+            raw_proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()
+            proto =raw_proto if raw_proto in ('http','https')else 'http'
+            try :
+                pl =_zgst4k .relay_playlist_token (m_zg_p .group (1 ),proto ,host )
+            except Exception as e :
+                self ._send (502 ,f'超高清线路暂不可用: {e }\n',head_only =head_only )
+                return 
+            self ._send (200 ,pl ,'application/vnd.apple.mpegurl',head_only =head_only ,extra_headers ={'X-YSP-Source':'zgst4k'})
+            return 
+        m_zg_s =re .match (r'^/zgst4k_s/([0-9a-f]{16})\.ts$',path )
+        if m_zg_s :
+            if not _zgst4k :
+                self ._send (404 ,'not found\n',head_only =head_only )
+                return 
+            try :
+                res =_zgst4k .relay_segment (m_zg_s .group (1 ),self .headers .get ('Range'))
+            except Exception as e :
+                self ._send (502 ,f'超高清分片暂不可用: {e }\n',head_only =head_only )
+                return 
+            if not res :
+                self ._send (404 ,'not found\n',head_only =head_only )
+                return 
+            st ,ctype ,data ,extra =res 
+            self ._send (st ,data ,ctype ,head_only =head_only ,extra_headers =extra )
+            return 
+        m_zg_r =re .match (r'^/zgst4k_r/([a-z0-9]+)/(seg_\d{5}\.ts)$',path )
+        if m_zg_r :
+            data =_zgst4k .restream_segment (m_zg_r .group (1 ),m_zg_r .group (2 ))if _zgst4k else None 
+            if data is None :
+                self ._send (404 ,'not found\n',head_only =head_only )
+                return 
+            self ._send (200 ,data ,'video/mp2t',head_only =head_only )
+            return 
         m_hsj =re .match (r'^/(hsj_[0-9a-f]+)\.m3u8$',path )
         if m_hsj :
             if not _hsj or not _hsj .enabled ():
@@ -3984,6 +4061,17 @@ class Handler (BaseHTTPRequestHandler ):
             raw_slug =normalize_channel (m .group (1 ))
             canonical =ALIAS_MAP .get (raw_slug ,raw_slug )
             ch =get_channel_instance (canonical )
+            if not ch and _zgst4k and _zgst4k .is_channel (canonical ):
+                host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
+                raw_proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()
+                proto =raw_proto if raw_proto in ('http','https')else 'http'
+                try :
+                    pl =_zgst4k .relay_playlist (canonical ,proto ,host )
+                except Exception as e :
+                    self ._send (502 ,f'超高清线路暂不可用: {e }\n',head_only =head_only )
+                    return 
+                self ._send (200 ,pl ,'application/vnd.apple.mpegurl',head_only =head_only ,extra_headers ={'X-YSP-Source':'zgst4k'})
+                return 
             if not ch :
                 self ._send (404 ,'未知频道\n',head_only =head_only )
                 return 
@@ -4236,6 +4324,8 @@ def main ():
     srv =ThreadingHTTPServer ((args .bind ,args .port ),Handler )
     if _hsj and _hsj .enabled ():
         threading .Thread (target =getattr (_hsj ,'warm',_hsj .catalog ),daemon =True ,name ='hsj-catalog').start ()
+    if _zgst4k :
+        threading .Thread (target =_zgst4k .warm ,daemon =True ,name ='zgst4k-warm').start ()
     channels_count =len (global_channel_dir .unique_channels ())
     c_yangshi =len ([c for c in global_channel_dir .unique_channels ()if c ['group']=='央视'])
     c_weishi =len ([c for c in global_channel_dir .unique_channels ()if c ['group']=='卫视'])
@@ -4246,6 +4336,8 @@ def main ():
     log (f'ysp-live {__version__} 启动成功: {channels_count } 个独立频道 (央视 {c_yangshi } 路, 卫视 {c_weishi } 路)')
     if _hsj :
         log ('华视界扩展线路: '+('已启用 (随 /all.m3u 输出, 海外分组独立订阅 /overseas.m3u, ?hsj=0 可关闭)' if _hsj .enabled () else '未配置 (设置 YSP_HSJ_TOKEN 后启用)'))
+    if _zgst4k :
+        log ('超高清分组: 已启用 (随 /all.m3u 输出在卫视之后, 央视 4K/8K 3 路 + 卫视 4K 14 路, ?group=超高清 可单独订阅)')
     log (f'全频道订阅:   http://localhost:{args .port }/all.m3u')
     log (f'系统健康度:   http://localhost:{args .port }/health')
     log (f'实时诊断日志: http://localhost:{args .port }/diag')
