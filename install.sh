@@ -6,7 +6,12 @@ ROOT_DIR="/root/ysp-live"
 PROJECT_DIR="$ROOT_DIR/ysp-live-main"
 DATA_DIR="$PROJECT_DIR/data"
 PORT="8767"
+# 项目压缩包下载源：优先 GitHub 直连，失败/过慢时自动切换国内可访问的加速镜像
 REPO_ZIP="https://codeload.github.com/tmxk2020/ysp-live/zip/refs/heads/main"
+REPO_MIRRORS="
+https://gh-proxy.com/https://github.com/tmxk2020/ysp-live/archive/refs/heads/main.zip
+https://github.com/tmxk2020/ysp-live/archive/refs/heads/main.zip
+"
 
 say() { printf '%s\n' "$*"; }
 line() { say '============================================================'; }
@@ -46,21 +51,42 @@ docker_compose_cmd() {
     return 0
 }
 
+download_source() {
+    url="$1"
+    out="$2"
+    if command -v curl >/dev/null 2>&1; then
+        # 连接 10 秒超时；持续 15 秒低于 4KB/s 视为卡死自动放弃，切换到下一个源
+        curl -fL --connect-timeout 10 --speed-limit 4096 --speed-time 15 --max-time 300 "$url" -o "$out"
+    else
+        wget -T 15 -t 2 -O "$out" "$url"
+    fi
+}
+
 fetch_source() {
     TMP_DIR="$ROOT_DIR/.update-tmp"
     ZIP_FILE="$ROOT_DIR/ysp-live-latest.zip"
     rm -rf "$TMP_DIR"
     mkdir -p "$TMP_DIR" || return 1
-    say "[1/4] 正在从 GitHub 下载最新项目文件..."
-    if command -v curl >/dev/null 2>&1; then
-        curl -fL --connect-timeout 20 --retry 2 "$REPO_ZIP" -o "$ZIP_FILE" || return 1
-    elif command -v wget >/dev/null 2>&1; then
-        wget -O "$ZIP_FILE" "$REPO_ZIP" || return 1
-    else
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
         say "错误：系统需要安装 curl 或 wget。"
         return 1
     fi
     command -v unzip >/dev/null 2>&1 || { say "错误：系统需要安装 unzip。"; return 1; }
+    say "[1/4] 正在下载最新项目文件（直连失败会自动切换加速镜像）..."
+    downloaded=0
+    for src in "$REPO_ZIP" $REPO_MIRRORS; do
+        say "  下载源：$src"
+        rm -f "$ZIP_FILE"
+        if download_source "$src" "$ZIP_FILE" && [ -s "$ZIP_FILE" ] && unzip -tq "$ZIP_FILE" >/dev/null 2>&1; then
+            downloaded=1
+            break
+        fi
+        say "  该下载源不可用或下载中断，自动切换下一个源..."
+    done
+    if [ "$downloaded" -ne 1 ]; then
+        say "错误：所有下载源均失败，请检查网络后重试。"
+        return 1
+    fi
     unzip -q "$ZIP_FILE" -d "$TMP_DIR" || return 1
     SOURCE_DIR="$TMP_DIR/ysp-live-main"
     [ -f "$SOURCE_DIR/Dockerfile" ] || { say "错误：下载的项目中缺少 Dockerfile。"; return 1; }
@@ -231,6 +257,7 @@ do_purge() {
     read answer
     [ "$answer" = "DELETE" ] || { say "已取消操作。"; return 0; }
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    docker image rm "ysp-live:20261219g-TMXK" >/dev/null 2>&1 || true
     docker image rm "ysp-live:20261219f-TMXK" >/dev/null 2>&1 || true
     docker image rm "ysp-live:20261203-TMXK" >/dev/null 2>&1 || true
     docker image rm "ysp-live:20261129-TMXK" >/dev/null 2>&1 || true

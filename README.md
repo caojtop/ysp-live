@@ -10,7 +10,7 @@ ysp-live 是一款基于 Docker 运行的轻量级直播网关，提供统一 M3
 
 ### 流畅播放体验
 - **快速换台**：优化频道请求与切换流程，减少等待时间。
-- **多线路切换**：支持设备协议与 BK 双线路，线路异常时可自动切换，提升频道可用性。
+- **多线路切换**：支持设备协议与 BK 双线路，线路异常时可自动切换，提升频道可用性；卫视频道默认 JCE 主线路，JCE 失败/被限流时自动切换中国视听「歌华」备用线路（歌华也不可用时再回退 BK），观看会话结束或空闲后重新优先 JCE。
 - **高码率与 4K**：支持高码率线路及 4K/8K 频道，在快速启动与清晰画质之间取得平衡。
 - **7 天回看**：订阅自带回看标签，兼容的播放器可直接回看近 7 天节目。
 - **节目单**：订阅内置 EPG 节目单地址，播放器可直接显示节目指南。
@@ -37,11 +37,21 @@ ysp-live 是一款基于 Docker 运行的轻量级直播网关，提供统一 M3
 
 ## 一键部署
 
-在终端（SSH）中运行以下命令，即可通过 Docker 一键安装或更新到 GitHub 最新版本：
+在终端（SSH）中运行以下命令，即可通过 Docker 一键安装或更新到 GitHub 最新版本。
+
+国内网络推荐（jsDelivr CDN，通常比 GitHub 直连更快）：
+
+```sh
+sh -c "$(wget -O- https://cdn.jsdelivr.net/gh/tmxk2020/ysp-live@main/install.sh)"
+```
+
+GitHub 直连：
 
 ```sh
 sh -c "$(wget -O- https://raw.githubusercontent.com/tmxk2020/ysp-live/main/install.sh)"
 ```
+
+> 安装脚本下载项目压缩包时默认直连 GitHub，若连接失败或持续低速（低于 4KB/s 超过 15 秒）会自动切换到加速镜像重试；Docker 基础镜像使用国内镜像源，构建依赖优先使用阿里云 Alpine 源，镜像源不可用时自动回退官方源。若脚本本身拉取失败，可改用上面的另一条命令或手动 `git clone` 后执行 `docker compose up -d --build`。
 
 ## 访问入口
 
@@ -77,7 +87,7 @@ sh -c "$(wget -O- https://raw.githubusercontent.com/tmxk2020/ysp-live/main/insta
 ### 启用方式
 
 ```sh
-YSP_HSJ_TOKEN=你的token sh -c "$(wget -O- https://raw.githubusercontent.com/tmxk2020/ysp-live/main/install.sh)"
+YSP_HSJ_TOKEN=你的token sh -c "$(wget -O- https://cdn.jsdelivr.net/gh/tmxk2020/ysp-live@main/install.sh)"
 ```
 
 或在 `docker-compose.yml` 同目录新建 `.env`：
@@ -141,9 +151,10 @@ YSP_HSJ_TOKEN=你的token
 
 ## 版本与回退
 
-当前版本：`20261219f-TMXK`（「超高清」分组：央视 4K/8K 3 路 + 卫视 4K 13 路 + 4 条同频道线路，共 20 条，全部为 4K/8K 及以上；修复广东卫视4K 403，增强上游接口异常时的兜底）。
+当前版本：`20261219g-TMXK`（卫视频道新增中国视听「歌华」第三路备用：JCE 主线路失败/被限流时自动切歌华，歌华不可用时再回退 BK；前台换台遇 JCE 限流不再等待 9~10 秒；安装脚本支持加速镜像自动切换、Docker 构建优先使用国内源）。
 
 - **GitHub 备份**：
+  - 标签 `v20261219g-TMXK`：卫视频道新增歌华备用线路（JCE→歌华→BK），JCE 限流时前台快速切歌华，新增 `/gehua_s/` 分片中转（6 路 Range 并行下载+内存缓存），`/health`、`/diag` 增加歌华状态；install.sh 多源下载回退与 Dockerfile 国内 apk 源
   - 标签 `v20261219f-TMXK`：修复广东卫视4K 403（aliplayer UA），上游接口异常时改用备用接口/自动换访客 token，接口不可用时保留静态/备用线路兜底
   - 标签 `v20261219e-TMXK`：湖南卫视4K 去除两条同源重复线路，只保留主线路
   - 标签 `v20261219d-TMXK`：修正 4 个卫视 4K 台标白底为透明底
