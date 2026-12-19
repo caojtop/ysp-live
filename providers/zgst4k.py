@@ -3,12 +3,17 @@
 数据源：中国视听 App「超高清频道」列表接口（POST getColumnAllList, columnId=350），
 每次刷新返回带新鲜签名的直播地址（播放地址约 1 小时有效），本模块在网关内
 本地生成请求校验并缓存结果，按需刷新，不依赖任何外部设备。
+- 上游接口偶发返回「参数错误」时自动改试 column/getColumnList；
+- 内置 token 失效（返回 400 请重新登录）时自动调用 web/user/getVisitor 换取新访客 token 重试；
+- 上游接口不可用时，有静态/备用线路的频道（河北、浙江、江苏）继续走备用线路，不随接口一起失效。
 
 线路说明：
 - 河北卫视 4K 使用官方静态 4K 源（试播流，无 token）；
 - 浙江卫视 4K 上游为 RTMP，自动改用公开 HLS 线路；
 - 辽宁卫视 4K 上游仅 RTMP，由本机 ffmpeg 转封装为 HLS 后下发；
-- 江西/广东两路 CDN 对直连请求返回 403，仍保留在列表中，失败时由网关返回 502；
+- 广东卫视4K 上游 CDN 校验 UA，使用 aliplayer UA 即可正常播放；
+- 江西卫视4K 上游 CDN 对直连请求返回 403（多种 UA/Referer 均无效，疑为 IP 白名单），
+  仍保留在列表中，失败时由网关返回 502；
 - 同频道多线路：浙江/江苏/贵州/深圳（各 2 条）在订阅中以相同频道名重复列出多条线路
   （路由 /<slug>_alt.m3u8），只收录 4K 及以上线路；湖南上游（中国视听/芒果TV）与 fz、
   固定路径均为同一路 mgtv 流，重复线路无意义，已只保留主线路；
@@ -50,6 +55,8 @@ import urllib.request
 GROUP = '超高清'
 
 API_URL = 'https://api.chinaaudiovisual.cn/column/getColumnAllList'
+API_URL_ALT = 'https://api.chinaaudiovisual.cn/column/getColumnList'
+API_VISITOR_URL = 'https://api.chinaaudiovisual.cn/web/user/getVisitor'
 API_BODY = ('columnId=350&cityId=0&provinceId=0&version=1.1.4'
             '&token=PhbzeFtBVw9v3cOt4YY9AbY%2Bho5WJmxwWG1TClxNcpc%3D')
 API_KEY = b'01234567890123450123456789012345'
@@ -61,6 +68,10 @@ UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
       'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36')
 API_UA = 'okhttp/3.11.0'
 API_REFERER = 'https://api.chinaaudiovisual.cn/'
+# 个别上游 CDN 校验 UA：广东卫视4K 需 aliplayer，否则 403
+UA_OVERRIDE = {
+    'chinaaudiovisual.gdtv.cn': 'aliplayer',
+}
 FETCH_TIMEOUT = 12.0
 PLAYLIST_MAX_BYTES = 2 * 1024 * 1024
 SEGMENT_MAX_BYTES = 40 * 1024 * 1024
@@ -126,6 +137,7 @@ _lock = threading.RLock()
 _api_urls = {}            # slug -> 上游地址
 _api_at = 0.0
 _api_error = ''
+_api_token = ''           # 自动换取的新访客 token（空则沿用 API_BODY 内置 token）
 _api_refresh_lock = threading.Lock()
 _last_ok = {}             # slug -> (timestamp, source)
 _last_error = {}          # slug -> str
@@ -224,17 +236,56 @@ def _make_sign(url, params):
 
 
 # ---------- 上游地址获取与缓存 ----------
-def _refresh_api():
-    global _api_urls, _api_at, _api_error
+def _api_params():
     params = dict(urllib.parse.parse_qsl(API_BODY, keep_blank_values=True))
-    sign = _make_sign(API_URL, params)
-    req = urllib.request.Request(API_URL, data=API_BODY.encode(), method='POST',
-                                 headers={'sign': sign,
+    if _api_token:
+        params['token'] = _api_token
+    return params
+
+
+def _post_api(url, params):
+    body = urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, data=body.encode(), method='POST',
+                                 headers={'sign': _make_sign(url, params),
                                           'Content-Type': 'application/x-www-form-urlencoded',
                                           'User-Agent': API_UA})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(req, timeout=API_TIMEOUT) as resp:
-        payload = json.loads(resp.read(1024 * 1024).decode('utf-8', 'replace'))
+        return json.loads(resp.read(1024 * 1024).decode('utf-8', 'replace'))
+
+
+def _api_login_expired(payload):
+    return payload.get('code') == 400 or '重新登录' in str(payload.get('msg') or '')
+
+
+def _refresh_visitor_token():
+    global _api_token
+    payload = _post_api(API_VISITOR_URL, {})
+    data = payload.get('data')
+    token = str(data.get('token') or '') if isinstance(data, dict) else ''
+    if payload.get('code') != 0 or not token:
+        raise ZgstError('访客令牌获取失败: %s' % json.dumps(payload, ensure_ascii=False)[:100])
+    _api_token = token
+    return token
+
+
+def _refresh_api():
+    global _api_urls, _api_at, _api_error
+    params = _api_params()
+    payload = _post_api(API_URL, params)
+    if payload.get('code') != 0 or not isinstance(payload.get('data'), list):
+        if _api_login_expired(payload):
+            params = _api_params()
+            params['token'] = _refresh_visitor_token()
+            payload = _post_api(API_URL, params)
+    if payload.get('code') != 0 or not isinstance(payload.get('data'), list):
+        # 旧接口偶发返回「参数错误」时改试新接口 column/getColumnList
+        try:
+            alt = _post_api(API_URL_ALT, params)
+            if alt.get('code') == 0 and isinstance(alt.get('data'), list):
+                payload = alt
+        except Exception:
+            pass
     if payload.get('code') != 0 or not isinstance(payload.get('data'), list):
         raise ZgstError('上游返回异常: %s' % json.dumps(payload, ensure_ascii=False)[:120])
     found = {}
@@ -305,7 +356,8 @@ def _lookup(token, kind):
 
 
 def _headers_for(url, from_api):
-    headers = {'User-Agent': UA, 'Accept': '*/*'}
+    host = (urllib.parse.urlsplit(url).hostname or '').lower()
+    headers = {'User-Agent': UA_OVERRIDE.get(host, UA), 'Accept': '*/*'}
     if from_api:
         headers['Referer'] = API_REFERER
     return headers
@@ -508,11 +560,11 @@ def is_alt_channel(slug):
 def _candidates(slug):
     """返回 [(url, headers, is_rtmp, source)]：HLS 线路优先，RTMP 转封装最后兜底。"""
     api = {}
+    api_error = None
     try:
         api = _ensure_api()
-    except Exception:
-        if not PRIMARY_STATIC.get(slug):
-            raise
+    except Exception as exc:
+        api_error = exc
     http_cands = []
     rtmp_cands = []
     api_url = api.get(slug) or ''
@@ -525,6 +577,8 @@ def _candidates(slug):
         http_cands.append((static_url, _headers_for(static_url, False), False, 'zgst4k-static'))
     for alt in FZ_ALT.get(slug, []):
         http_cands.append((alt, _headers_for(alt, False), False, 'zgst4k-alt'))
+    if not http_cands and not rtmp_cands and api_error is not None:
+        raise api_error
     return http_cands + rtmp_cands
 
 
