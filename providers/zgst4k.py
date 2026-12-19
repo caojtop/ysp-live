@@ -9,13 +9,17 @@
 - 浙江卫视 4K 在上游是 RTMP，自动改用其公开 HLS 备用线路；
 - 辽宁卫视 4K 上游仅 RTMP，由本机 ffmpeg 转封装为 HLS 后下发；
 - 江西/广东两路 CDN 对直连请求返回 403，仍保留在列表中，失败时由网关返回 502；
-- 湖南/浙江/东方/江苏 4 路同时接入用户提供的第三方备用线路，主线路失败自动切换。
+- 湖南/浙江/东方/江苏 4 路同时接入用户提供的第三方备用线路，主线路失败自动切换，
+  并以「同频道多线路」形式在订阅中额外列出（路由 /<slug>_alt.m3u8）。
 
 对外接口（供主程序调用）：
     GROUP                         分组名 "超高清"
     channel_list()                -> [{'slug','name','base'} ...] 14 路卫视 4K
     is_channel(slug)              -> bool
+    alt_channel_list()            -> [{'slug','channel','name'} ...] 备用线路条目
+    is_alt_channel(slug)          -> bool
     relay_playlist(slug, proto, host) -> str  重写后的 m3u8（分片/子列表指向网关）
+    relay_playlist_alt(slug, proto, host) -> str  备用线路 m3u8
     relay_playlist_token(token, proto, host) -> str  子播放列表中转
     relay_segment(token, range_header=None)  -> (status, ctype, bytes, headers) | None
     restream_segment(slug, name)  -> bytes | None  ffmpeg 转封装分片
@@ -67,6 +71,13 @@ FZ_ALT = {
                'http://ali-xwl.cztv.com/live/channel4k2160p.m3u8'],
     'dfws4k': ['http://45.192.97.170:8880/play/10115.m3u8'],
     'jsws4k': ['http://45.192.97.170:8880/play/10116.m3u8'],
+}
+# 订阅中以同频道多线路条目输出的备用线路（每频道取用户提供线路的首条）
+ALT_SLUGS = {
+    'hnws4k': 'hnws4k_alt',
+    'zjws4k': 'zjws4k_alt',
+    'dfws4k': 'dfws4k_alt',
+    'jsws4k': 'jsws4k_alt',
 }
 
 # 顺序与「中国视听」超高清列表一致
@@ -455,6 +466,23 @@ def is_channel(slug):
     return slug in CHANNEL_BY_SLUG
 
 
+ALT_CHANNEL_BY_SLUG = {v: k for k, v in ALT_SLUGS.items()}
+
+
+def alt_channel_list():
+    out = []
+    for channel, slug in ALT_SLUGS.items():
+        ch = CHANNEL_BY_SLUG.get(channel)
+        if not ch or not (FZ_ALT.get(channel) or []):
+            continue
+        out.append({'slug': slug, 'channel': channel, 'name': ch['name']})
+    return out
+
+
+def is_alt_channel(slug):
+    return slug in ALT_CHANNEL_BY_SLUG
+
+
 def _candidates(slug):
     """返回 [(url, headers, is_rtmp, from_api)]：HLS 线路优先，RTMP 转封装最后兜底。"""
     api = _ensure_api()
@@ -509,6 +537,39 @@ def relay_playlist(slug, proto, host):
     with _lock:
         _last_error[slug] = message
     raise ZgstError(message or '上游不可用')
+
+
+def relay_playlist_alt(alt_slug, proto, host):
+    """备用线路条目（/<slug>_alt.m3u8）：只走用户提供的对应第三方线路。"""
+    channel = ALT_CHANNEL_BY_SLUG.get(alt_slug)
+    if not channel:
+        raise ZgstError('未知备用线路')
+    urls = FZ_ALT.get(channel) or []
+    if not urls:
+        raise ZgstError('暂无备用线路')
+    url = urls[0]
+    key = (alt_slug, proto, host)
+    now = time.time()
+    with _lock:
+        cached = _pl_cache.get(key)
+    if cached and now - cached[1] < PLAYLIST_CACHE_TTL:
+        return cached[0]
+    headers = _headers_for(url, False)
+    try:
+        upstream, final_url = _fetch_playlist(url, headers)
+        text = _rewrite_playlist(upstream, final_url, headers, proto, host)
+    except Exception as exc:
+        message = '%s: %s' % (type(exc).__name__, str(exc)[:100])
+        with _lock:
+            _last_error[alt_slug] = message
+        raise ZgstError(message)
+    with _lock:
+        if len(_pl_cache) > 256:
+            _pl_cache.clear()
+        _pl_cache[key] = (text, time.time())
+        _last_ok[alt_slug] = (time.time(), 'zgst4k-alt')
+        _last_error.pop(alt_slug, None)
+    return text
 
 
 def relay_playlist_token(token, proto, host):
