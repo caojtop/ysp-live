@@ -14,3 +14,4 @@ REGISTRY = {
 }
 
 __all__ = ['REGISTRY', 'huashijie', 'zgst4k']
+

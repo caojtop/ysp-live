@@ -304,3 +304,4 @@ if [ "$(id -u 2>/dev/null)" != "0" ]; then
     exit 1
 fi
 menu
+
