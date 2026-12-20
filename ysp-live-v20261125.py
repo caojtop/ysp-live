@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261220b'
+__version__ = '20261220c'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -3847,7 +3847,7 @@ class Handler (BaseHTTPRequestHandler ):
             "huashijie":(_hsj .status ()if _hsj else {"provider":"huashijie","enabled":False}),
             "zgst4k":(_zgst4k .status ()if _zgst4k else {"provider":"zgst4k","channels":0}),
             "gehua":(_gehuaws .status ()if _gehuaws else {"provider":"gehua","channels":0}),
-            "routes":["/","/all.m3u","/overseas.m3u","/diag","/health","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts"]
+            "routes":["/","/all.m3u","/overseas.m3u","/diag","/health","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/hsj_s/<id>.ts","/hsj_l/<id>","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts"]
             }
             self ._send (200 ,json .dumps (health_data ,ensure_ascii =False ,indent =2 ),'application/json; charset=utf-8',head_only =head_only )
             return 
@@ -4179,6 +4179,36 @@ class Handler (BaseHTTPRequestHandler ):
                 return 
             self ._send (200 ,seg_bytes ,'video/mp2t',head_only =head_only ,extra_headers ={'Cache-Control':'no-store'})
             return 
+        m_hsj_live =re .match (r'^/hsj_l/([0-9a-f]{16})$',path )
+        if m_hsj_live :
+            if not _hsj or not _hsj .enabled ():
+                self ._send (404 ,'华视界线路未启用（需配置 YSP_HSJ_TOKEN）\n',head_only =head_only )
+                return
+            stream ,_declared =_hsj .relay_stream (m_hsj_live .group (1))
+            if stream is None :
+                self ._send (404 ,'not found\n',head_only =head_only )
+                return
+            try :
+                self .send_response (200 )
+                self .send_header ('Content-Type','video/mp2t')
+                self .send_header ('Access-Control-Allow-Origin','*')
+                self .send_header ('Cache-Control','no-store')
+                self .send_header ('X-YSP-Source','huashijie-relay')
+                self .send_header ('Transfer-Encoding','chunked')
+                self .end_headers ()
+                if not head_only :
+                    for chunk in stream :
+                        if not chunk :
+                            continue
+                        self .wfile .write (('%x\r\n'%len (chunk )).encode ('ascii'))
+                        self .wfile .write (chunk )
+                        self .wfile .write (b'\r\n')
+                        self .wfile .flush ()
+                    self .wfile .write (b'0\r\n\r\n')
+                    self .wfile .flush ()
+            except (BrokenPipeError ,ConnectionResetError ,OSError ):
+                pass
+            return
         m =re .match (r'^/([\w-]+)\.m3u8$',path )
         if m :
             self.live_request_started = time.monotonic_ns()

@@ -30,6 +30,7 @@ token 值本身不参与鉴权，只作为部署开关。
     should_relay(slug)              -> bool
     relay_playlist(slug, proto, host) -> str
     relay_segment(token)            -> bytes | None
+    relay_stream(token)             -> (iterator, declared_bytes) | (None, 0)
     logo_bytes(slug)                -> bytes | None
     epg_xml()                       -> bytes | None
     set_cache_dir(path)             -> None
@@ -96,6 +97,8 @@ OVERSEAS_GROUP_DENY = (
 DEAD_TTL = 1800.0
 RELAY_TTL = 900.0
 RELAY_MAX_URLS = 20000
+STREAM_TIMEOUT = 30.0           # 直连流单次读取超时（读到数据即刷新，不影响长时间观看）
+STREAM_CHUNK = 64 * 1024        # 流式转发块大小，低内存边读边发
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'huashijie.json')
 
 # ---- CCSH/IPTV 台标与节目单 ----
@@ -454,6 +457,27 @@ def _opener_for(use_proxy):
                 _opener_cache.clear()
             _opener_cache[key] = opener
         return opener
+
+
+def _open_relay(url, timeout, probe_bytes=0):
+    """打开中转上游：直连优先，失败且配置了代理时自动降级到代理。
+
+    返回 (响应对象, 预读字节)；调用方负责关闭响应。这样 OpenWrt host 网络下
+    既能在直连可达时零代理开销，也能在直连不通时借道 passwall 等代理。
+    """
+    proxy = _proxy_url()
+    order = [False, True] if proxy else [False]
+    last_exc = None
+    for use_proxy in order:
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': UA})
+            resp = _opener_for(use_proxy).open(req, timeout=timeout)
+            head = resp.read(probe_bytes) if probe_bytes else b''
+            return resp, head
+        except Exception as exc:
+            last_exc = exc
+            continue
+    raise last_exc if last_exc else HsjError('relay open failed')
 
 
 def _fetch_list(url):
@@ -845,7 +869,13 @@ def _rewrite_playlist(text, base_url, proto, host, use_proxy):
 
 
 def relay_playlist(slug, proto, host):
-    """拉取上游 m3u8 并把分片地址重写为网关中转地址。失败抛 HsjError。"""
+    """把上游变成网关中转 m3u8。
+
+    - 上游本身是 m3u8：逐行解析并把分片重写为 /hsj_s/<token>.ts。
+    - 上游是直连 TS/FLV 直播流（本项目海外源多为这种）：生成一个单行 m3u8，
+      指向 /hsj_l/<token> 由网关流式转发，播放器全程只连网关，不直连海外。
+    失败抛 HsjError。
+    """
     group = group_of(slug)
     use_proxy = is_overseas_group(group) and bool(_proxy_url())
     key = (slug, proto, host)
@@ -855,22 +885,79 @@ def relay_playlist(slug, proto, host):
     if cached and now - cached[1] < 1.0:
         return cached[0]
     location = resolve(slug)
-    opener = _opener_for(use_proxy)
-    req = urllib.request.Request(location, headers={'User-Agent': UA})
     try:
-        with opener.open(req, timeout=TIMEOUT) as resp:
-            raw = resp.read(2 * 1024 * 1024)
+        resp, head = _open_relay(location, TIMEOUT, probe_bytes=4096)
     except Exception as exc:
         raise HsjError('relay playlist failed: %s' % type(exc).__name__) from None
-    text = raw.decode('utf-8', 'replace')
-    if '#EXTM3U' not in text:
-        raise HsjError('relay playlist invalid')
-    rewritten = _rewrite_playlist(text, location, proto, host, use_proxy)
+    try:
+        ctype = (resp.headers.get('Content-Type') or '').lower()
+        head_text = head.decode('utf-8', 'replace').lstrip()
+        # 上游是 m3u8 播放列表
+        if '#EXTM3U' in head_text or 'mpegurl' in ctype:
+            raw = head + resp.read(2 * 1024 * 1024)
+            text = raw.decode('utf-8', 'replace')
+            if '#EXTM3U' not in text:
+                raise HsjError('relay playlist invalid')
+            rewritten = _rewrite_playlist(text, location, proto, host, use_proxy)
+        # 上游是直连直播流（TS/FLV/视频二进制），用网关流式转发包装
+        elif _looks_like_stream(head, ctype, location):
+            token = _relay_register(location, use_proxy)
+            rewritten = (
+                '#EXTM3U\n#EXT-X-VERSION:3\n'
+                '#EXT-X-TARGETDURATION:10\n'
+                '#EXT-X-MEDIA-SEQUENCE:0\n'
+                '#EXTINF:10.0,\n'
+                '%s://%s/hsj_l/%s\n' % (proto, host, token)
+            )
+        else:
+            raise HsjError('relay playlist invalid')
+    finally:
+        resp.close()
     with _lock:
         if len(_relay_pl_cache) > 512:
             _relay_pl_cache.clear()
         _relay_pl_cache[key] = (rewritten, now)
     return rewritten
+
+
+def relay_stream(token):
+    """流式转发直连直播流：返回 (迭代器, 分片声明字节数)。
+
+    迭代器边读边产出，让播放器持续收到数据而不是等上游结束；配合主程序
+    chunked 输出，避免把整场直播攒在内存里。失败返回 (None, 0)。
+    """
+    now = time.time()
+    with _relay_lock:
+        entry = _relay_urls.get(token)
+        if entry and entry[1] <= now:
+            _relay_urls.pop(token, None)
+            entry = None
+    if not entry:
+        return None, 0
+    url, _expires, _use_proxy = entry
+    # 每次播放续期，避免长时间观看时 token 到期
+    with _relay_lock:
+        _relay_urls[token] = (url, now + RELAY_TTL, _use_proxy)
+
+    def generate():
+        resp = None
+        try:
+            resp, _ = _open_relay(url, STREAM_TIMEOUT)
+            while True:
+                chunk = resp.read(STREAM_CHUNK)
+                if not chunk:
+                    break
+                yield chunk
+        except Exception:
+            return
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+    return generate(), 0
 
 
 def relay_segment(token):
@@ -882,10 +969,10 @@ def relay_segment(token):
             entry = None
     if not entry:
         return None
-    url, _expires, use_proxy = entry
-    req = urllib.request.Request(url, headers={'User-Agent': UA})
+    url, _expires, _use_proxy = entry
     try:
-        with _opener_for(use_proxy).open(req, timeout=15.0) as resp:
+        resp, _ = _open_relay(url, 15.0)
+        with resp:
             return resp.read(20 * 1024 * 1024)
     except Exception:
         return None
