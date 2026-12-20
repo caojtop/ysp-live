@@ -17,7 +17,7 @@
 - 同频道多线路：浙江/江苏/贵州/深圳（各 2 条）在订阅中以相同频道名重复列出多条线路
   （路由 /<slug>_alt.m3u8），只收录 4K 及以上线路；湖南上游（中国视听/芒果TV）与 fz、
   固定路径均为同一路 mgtv 流，重复线路无意义，已只保留主线路；
-- 天津/四川官方源仅 1080p，已从超高清分组移出（原卫视分组不受影响）；东方 1080p
+- 天津/四川官方源重新纳入超高清分组（原卫视分组不受影响）；东方 1080p
   备用线路也已移除。
 
 对外接口（供主程序调用）：
@@ -108,9 +108,10 @@ ALT_LINES = {
     'szws4k': ['http://livepull-tcyzb.sztv.com.cn/4KBack.m3u8'],
 }
 
-# 顺序与中国视听超高清列表一致（天津/四川源仅 1080p，不列入；河北为官方静态 4K 源）
+# 顺序与中国视听超高清列表一致（河北为官方静态 4K 源）
 CHANNELS = [
     {'slug': 'bjws4k', 'name': '北京卫视4K', 'base': 'bjws', 'key': '北京卫视'},
+    {'slug': 'tjws4k', 'name': '天津卫视4K', 'base': 'tjws', 'key': '天津卫视'},
     {'slug': 'lnws4k', 'name': '辽宁卫视4K', 'base': 'lnws', 'key': '辽宁卫视'},
     {'slug': 'dfws4k', 'name': '东方卫视4K', 'base': 'dfws', 'key': '东方卫视'},
     {'slug': 'jsws4k', 'name': '江苏卫视4K', 'base': 'jsws', 'key': '江苏卫视'},
@@ -120,6 +121,7 @@ CHANNELS = [
     {'slug': 'hnws4k', 'name': '湖南卫视4K', 'base': 'hnws', 'key': '湖南卫视'},
     {'slug': 'gdws4k', 'name': '广东卫视4K', 'base': 'gdws', 'key': '广东卫视'},
     {'slug': 'cqws4k', 'name': '重庆卫视4K', 'base': 'cqws', 'key': '重庆卫视'},
+    {'slug': 'scws4k', 'name': '四川卫视4K', 'base': 'scws', 'key': '四川卫视'},
     {'slug': 'gzws4k', 'name': '贵州卫视4K', 'base': 'gzws', 'key': '贵州卫视'},
     {'slug': 'szws4k', 'name': '深圳卫视4K', 'base': 'szws', 'key': '深圳卫视'},
     {'slug': 'hebws4k', 'name': '河北卫视4K', 'base': 'hebws', 'key': '河北卫视'},
