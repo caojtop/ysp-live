@@ -57,6 +57,15 @@ import urllib.request
 
 DEFAULT_ENDPOINT = 'http://39.103.61.252:1230/hsj_live.php'
 DEFAULT_SOURCE_URL = 'https://iptv.445569.xyz/live.m3u'
+# 海外直连源（国内网络可达，优先 302 直链，网关零开销）
+# 每项 (标识, 地址)；四源合并后按地区重新分类。可用 YSP_HSJ_SOURCE 整体覆盖。
+DEFAULT_SOURCES = (
+    ('gangao', 'https://cdn.qd.je/live.m3u'),
+    ('gangtai', 'https://fz.tmxk.kdns.fr/%E9%A6%99%E6%B8%AF%E6%B8%AF%E5%8F%B0/live.m3u'),
+    ('hrtv', 'https://hrtv.118138.xyz/tv_proxy.m3u'),
+    ('huashi', 'https://445569.pages.dev/https://raw.githubusercontent.com/swhtv/111/refs/heads/main/'
+               '%E5%8D%8E%E8%A7%86box%E5%8D%8E%E8%A7%86%E5%A4%A7%E5%85%A8swtv'),
+)
 UA = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
     'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36'
@@ -93,6 +102,28 @@ OVERSEAS_GROUP_ALLOW = (
 OVERSEAS_GROUP_DENY = (
     '直播', '赛事回放', '赛事', '日篮', '澳NBL', 'ITV', '咪视界', '内网',
     'NewTV', 'BestTV', '收藏', ' TG', '香港超',
+)
+# 地区分类输出顺序（老华视界风格：先港澳台，再按国家/地区）
+REGION_ORDER = ('香港', '澳门', '台湾', '大陆', '美国', '英国', '日本', '韩国', '东南亚', '欧洲', '拉美', '综合')
+# 华视大全源按国家分组，组名直接映射地区
+REGION_GROUP_MAP = {
+    '土耳其': '欧洲', 'sw-mexico': '拉美', 'vietnam越南': '东南亚',
+    'chile el salvador': '拉美', 'thailan泰国': '东南亚', 'brasil巴西': '拉美',
+    'sw-italia': '欧洲', 'deutsch poland': '欧洲', 'sw-combodia': '东南亚',
+}
+# 频道名地区规则：(地区, 中文子串, 英文品牌词)。英文用宽松词边界，允许后接数字/小写后缀。
+REGION_NAME_RULES = (
+    ('香港', ('香港', '翡翠', '亚洲', '亚视', '港台', '有线', '明珠', '无线'), ('tvb', 'hoy', 'viutv', 'rthk', 'now')),
+    ('澳门', ('澳门', '澳视', '澳門'), ('tdm',)),
+    ('台湾', ('台湾', '台視', '台视', '中视', '华视', '民视', '三立', '东森', '中天', '壹电视', '公视', '纬来', '靖天', '非凡', '龙华', '年代'), ('tvbs', 'ttv', 'cts')),
+    ('大陆', ('央视', '卫视', '湖南', '浙江', '江苏', '广东', '北京', '上海', '东方', '山东', '四川', '深圳', '凤凰', '中国', '重温经典'), ('cctv',)),
+    ('美国', ('美国', '美洲'), ('cnn', 'fox', 'nbc', 'abc', 'cbs', 'espn', 'hbo', 'discovery', 'bloomberg', 'msnbc', 'corus', 'citytv', 'cp24')),
+    ('英国', ('英国',), ('bbc', 'itv', 'sky')),
+    ('日本', ('日本',), ('nhk', 'tbs', 'fuji', 'ntv')),
+    ('韩国', ('韩国', '韓國'), ('kbs', 'mbc', 'sbs', 'tvn', 'arirang')),
+    ('东南亚', ('越南', '泰国', '新加坡', '马来', '印尼', '菲律宾', '柬埔寨', '天映'), ('vtv', 'astv', 'thai')),
+    ('欧洲', ('德国', '法国', '意大利', '西班牙', '俄罗斯', '土耳其', '波兰'), ('rtve', 'rai', 'tagesschau', 'france', 'euronews', 'bein')),
+    ('拉美', ('巴西', '墨西哥', '智利', '阿根廷', '拉美'), ('brasil', 'mexico', 'chile', 'globo', 'televisa')),
 )
 DEAD_TTL = 1800.0
 RELAY_TTL = 900.0
@@ -210,6 +241,17 @@ def _source_url():
     return DEFAULT_SOURCE_URL
 
 
+def _source_urls():
+    """返回全部海外源 [(标识, 地址)]。YSP_HSJ_SOURCE 可整体覆盖为单源。"""
+    custom = os.environ.get('YSP_HSJ_SOURCE', '').strip()
+    if custom.startswith(('http://', 'https://')):
+        return [('custom', custom)]
+    full = os.environ.get('YSP_HSJ_URL', '').strip()
+    if full.startswith(('http://', 'https://')) and 'hsj_live.php' not in full:
+        return [('custom', full)]
+    return list(DEFAULT_SOURCES)
+
+
 def _play_ttl():
     raw = os.environ.get('YSP_HSJ_PLAY_TTL', '').strip()
     if raw:
@@ -228,16 +270,20 @@ def _proxy_url():
 
 
 def _relay_mode():
-    raw = os.environ.get('YSP_HSJ_RELAY', 'overseas').strip().lower()
+    """默认 auto：直链优先，直连失败的频道才走网关中转兜底。"""
+    raw = os.environ.get('YSP_HSJ_RELAY', 'auto').strip().lower()
     if raw in ('0', 'off', 'false', 'no', 'none', 'disable', 'disabled'):
         return 'off'
     if raw in ('1', 'all', 'on', 'true', 'yes'):
         return 'all'
-    return 'overseas'
+    return 'auto'
 
 
 def is_overseas_group(group_name):
     name = group_name or ''
+    # 四源地区分类：除「大陆」外的地区组都属海外线路
+    if name in REGION_ORDER and name != '大陆':
+        return True
     return any(k in name for k in OVERSEAS_GROUP_KEYWORDS)
 
 
@@ -533,6 +579,26 @@ def _channel_blocked(channel_name):
     return False
 
 
+def _region_of(name, raw_group):
+    """按频道名/源分组把频道归入地区，用于老华视界式的地区分类。"""
+    low = re.sub(r'[\s　]+', '', _clean_channel_name(name)).lower()
+    gl = re.sub(r'[\s　]+', '', _clean_group_name(raw_group or '')).lower()
+    mapped = REGION_GROUP_MAP.get(gl)
+    if mapped:
+        return mapped
+    for region, zh_words, en_words in REGION_NAME_RULES:
+        if any(w in low for w in zh_words):
+            return region
+        if any(_word_hit(low, w) for w in en_words):
+            return region
+    return '综合'
+
+
+def _word_hit(text, word):
+    """英文品牌词前缀匹配：词前不能是字母，允许后接小写后缀（hoytv/tvbs/tvbplus/viutvsix）。"""
+    return re.search(r'(?<![a-z])' + re.escape(word), text) is not None
+
+
 def _stable_slug(group, name):
     """归一化频道名复用旧 slug；上游改名后订阅地址不失效。
 
@@ -668,10 +734,100 @@ def _parse_catalog(text):
     return _parse_list(text)
 
 
-def _refresh_now(url, now):
+def _entries_from_text(text):
+    """把单个源解析为 [(name, url, source_logo, raw_group)]，兼容 M3U 与 #genre# 两种格式。"""
+    out = []
+    if '#EXTM3U' in text[:2048]:
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            s = line.strip()
+            if not s.startswith('#EXTINF'):
+                continue
+            m_group = re.search(r'group-title="([^"]*)"', s)
+            raw_group = m_group.group(1).strip() if m_group else ''
+            raw_name = s.split(',', 1)[1].strip() if ',' in s else ''
+            m_logo = re.search(r'tvg-logo="([^"]*)"', s)
+            source_logo = m_logo.group(1).strip() if m_logo else ''
+            url = ''
+            for j in range(i + 1, min(i + 5, len(lines))):
+                nxt = lines[j].strip()
+                if nxt.startswith('#'):
+                    continue
+                if nxt.startswith(('http://', 'https://')):
+                    url = nxt
+                break
+            if raw_name and url:
+                out.append((raw_name, url, source_logo, raw_group))
+    else:
+        current = ''
+        for line in text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if s.endswith(',#genre#'):
+                current = s[:-len(',#genre#')].strip()
+                continue
+            if ',' not in s:
+                continue
+            name, url = s.split(',', 1)
+            name, url = name.strip(), url.strip()
+            if name and url.startswith(('http://', 'https://')):
+                out.append((name, url, '', current))
+    return out
+
+
+def _build_region_groups(entries):
+    """把多源合并后的频道按地区分组；组内按清理后名称去重，按 REGION_ORDER 排序。"""
+    buckets = collections.defaultdict(dict)
+    skipped = {'groups': 0, 'channels': 0}
+    for raw_name, url, source_logo, raw_group in entries:
+        if _group_blocked(raw_group) or _channel_blocked(raw_name):
+            skipped['channels'] += 1
+            continue
+        name = _clean_channel_name(raw_name)
+        if not name:
+            continue
+        region = _region_of(name, raw_group)
+        # 同名去重：优先保留带台标的条目
+        prev = buckets[region].get(name)
+        if prev and prev[2] and not source_logo:
+            continue
+        buckets[region][name] = (name, url, source_logo)
+    groups = []
+    for region in REGION_ORDER:
+        items = buckets.get(region)
+        if not items:
+            continue
+        channels = [
+            _make_channel(region, name, url, source_logo)
+            for name, url, source_logo in items.values()
+        ]
+        groups.append({'name': region, 'channels': channels})
+    if not groups:
+        raise HsjError('no channels parsed')
+    global _filtered_stats
+    _filtered_stats = skipped
+    return groups
+
+
+def _refresh_now(urls, now):
     global _catalog, _catalog_at, _catalog_failed_at, _last_error, _slug_index, _refreshing
+    # 逐源拉取，单源失败不影响其他源；四源全部失败才判定失败
+    entries = []
+    errors = []
+    for source_id, url in urls:
+        try:
+            entries.extend(_entries_from_text(_fetch_list(url)))
+        except Exception as exc:
+            errors.append('%s:%s' % (source_id, type(exc).__name__))
+    if not entries:
+        with _lock:
+            _catalog_failed_at = now
+            _last_error = 'all sources failed: ' + ', '.join(errors[:6])
+            _refreshing = False
+        return _catalog
     try:
-        groups = _parse_catalog(_fetch_list(url))
+        groups = _build_region_groups(entries)
     except HsjError as exc:
         with _lock:
             _catalog_failed_at = now
@@ -700,7 +856,7 @@ def catalog(force=False):
     global _refreshing
     if not enabled():
         return []
-    url = _source_url()
+    urls = _source_urls()
     now = time.time()
     with _lock:
         cached = _catalog
@@ -712,13 +868,13 @@ def catalog(force=False):
             with _lock:
                 if not _refreshing:
                     _refreshing = True
-                    threading.Thread(target=_refresh_now, args=(url, now), daemon=True, name='hsj-refresh').start()
+                    threading.Thread(target=_refresh_now, args=(urls, now), daemon=True, name='hsj-refresh').start()
         return cached
     with _lock:
         if _refreshing and not force:
             return _catalog
         _refreshing = True
-    return _refresh_now(url, now)
+    return _refresh_now(urls, now)
 
 
 def _looks_like_stream(head, content_type, url):
@@ -817,12 +973,14 @@ def group_of(slug):
 
 
 def should_relay(slug):
+    """直链优先：默认不中转；只有直连失败被标记 dead 的频道才走网关兜底。"""
     mode = _relay_mode()
     if mode == 'off':
         return False
     if mode == 'all':
         return True
-    return is_overseas_group(group_of(slug))
+    # auto：直连失败的频道才中转（resolve 失败会写入 _dead）
+    return is_dead(slug)
 
 
 def _relay_register(url, use_proxy):
