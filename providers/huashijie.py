@@ -1,54 +1,60 @@
-"""华视界（tvzb99 全量清单）provider —— 港澳台 / 海外 / 体育 / 电影 等扩展频道。
+"""华视界扩展线路 provider —— 港澳台 / 海外 / 体育 / 电影 等频道。
 
-数据源是一个带 token 的纯文本清单（`#genre#` 分组 + `频道名,播放地址`）：
-    http://<host>:1230/hsj_live.php?token=<token>
+数据源是公开的 M3U 清单（#EXTINF + group-title），默认取母源。
+启用门槛保持不变：必须配置 token（YSP_HSJ_TOKEN 或 YSP_HSJ_URL）才输出频道，
+token 值本身不参与鉴权，只作为部署开关。
 
 行为要点（均为实测结论）：
-- 清单里约 1000 条线路，但**并发请求上游会被降级**：同时打太多，p3.php 会把 302 指向
-  占位视频 d.jsy777.top/1119/jsy.mp4（16MB 的公告 mp4，不是直播）。串行请求时命中率正常。
-  所以 resolve() 对占位跳转做有限次重试，并在网关侧做缓存，避免播放器并发打爆上游。
-- 真正的直播地址是 `http://23.237.228.134/stream/s_xxx/index.m3u8`：标准明文 HLS，无 EXT-X-KEY，
-  分片是普通 MPEG-TS，不需要 Referer/UA，任何 IPTV 播放器可直接播。
-- token 属于用户凭据，不写进代码：通过环境变量 YSP_HSJ_URL（完整地址）或
-  YSP_HSJ_TOKEN（配合默认地址）注入，也可放到 providers/huashijie.json（已 gitignore）。
+- 母源混有直播平台、国内省台、运营商 ITV 等分组，按分组白名单/黑名单过滤，只保留海外频道。
+- 上游地址形态混合：302 跳转、明文 m3u8、直连 TS/FLV。resolve() 兼容三种形态，
+  遇到占位视频（jsy777/jsy666）时有限次重试，网关缓存解析结果避免并发打爆上游。
+- 频道命名混乱（繁简、空格、HD、台/频道后缀、品牌简称），EPG 匹配全部自动完成：
+  NFKC → 去括注 → 繁转简 → 去噪 → 三层索引 + 模糊匹配 + 品牌一致性校验。
+  映射结果持久化到缓存目录，上游改名后旧 slug 与旧 EPG 绑定保持稳定。
+- EPG 从 CCSH + epg.pw HK/TW/CN/SG/MY/JP 七源合并，按命中频道与时间窗裁剪，
+  避免把 60MB 原始 XML 塞进网关。
+- 台标优先 CCSH 台标库，未命中回退母源自带 tvg-logo；失败有缓存，不会反复回源。
 
-可选增强（20261203-TMXK）：
-- YSP_HSJ_PLAY_TTL：解析结果缓存秒数（默认 300，降低上游压力）。
-- YSP_HSJ_RELAY：海外分组是否经网关中转（默认 overseas = 海外中转、国内直连跳转；
-  1/all = 全部中转；0/off = 全部直连跳转）。
-- YSP_HSJ_PROXY：海外分组中转时使用的 HTTP 代理（如 http://127.0.0.1:7890）。
-  国内清单/解析/直连流一律不走代理，保证切国内海外互不影响。
-- 台标与节目单：随仓库打包 providers/ccsh_index.json（华视界频道名 -> CCSH/IPTV 台标文件名 / EPG id），
-  由网关 /hsj_logo/<slug>.png 与 /hsj_epg.xml 代理并缓存（多镜像回退），不把第三方地址写进订阅。
+可选环境变量：
+- YSP_HSJ_SOURCE：自定义 M3U 清单地址（默认母源）。
+- YSP_HSJ_PLAY_TTL：解析结果缓存秒数（默认 300）。
+- YSP_HSJ_RELAY：海外分组是否经网关中转（默认 overseas；1/all 全部；0/off 关闭）。
+- YSP_HSJ_PROXY：海外分组中转时使用的 HTTP 代理。
+- YSP_HSJ_GROUPS / YSP_HSJ_BLOCK：自定义分组白名单 / 频道名黑名单。
 
-对外接口：
+对外接口（主程序调用点未变）：
     enabled()                       -> bool
     catalog(force=False)            -> [{'name': 分类名, 'channels': [{'slug','name','url','logo','epg'}, ...]}, ...]
-    resolve(slug)                   -> str   可直接播放的 m3u8 地址
+    resolve(slug)                   -> str   可直接播放的地址
     is_overseas_group(group_name)   -> bool
-    should_relay(slug)              -> bool  该频道是否走网关中转
-    relay_playlist(slug, proto, host) -> str 经网关中转的重写后 m3u8
+    should_relay(slug)              -> bool
+    relay_playlist(slug, proto, host) -> str
     relay_segment(token)            -> bytes | None
-    logo_bytes(slug)                -> bytes | None  频道台标 PNG（本地缓存）
-    epg_xml()                       -> bytes | None  CCSH 节目单 XML（本地缓存）
-    set_cache_dir(path)             -> None   设置台标/节目单磁盘缓存目录
-    warm()                          -> None   预热清单与节目单
+    logo_bytes(slug)                -> bytes | None
+    epg_xml()                       -> bytes | None
+    set_cache_dir(path)             -> None
+    warm()                          -> None
     status()                        -> dict
 """
 from __future__ import annotations
 
 import collections
+import datetime
+import difflib
+import gzip
 import hashlib
 import json
 import os
 import re
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 
 DEFAULT_ENDPOINT = 'http://39.103.61.252:1230/hsj_live.php'
+DEFAULT_SOURCE_URL = 'https://iptv.445569.xyz/live.m3u'
 UA = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
     'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36'
@@ -57,15 +63,11 @@ TIMEOUT = 12.0
 CATALOG_TTL = 600.0          # 清单缓存 10 分钟
 CATALOG_FAIL_COOLDOWN = 60.0
 PLAY_TTL = 300.0             # 解析结果缓存 5 分钟（可用 YSP_HSJ_PLAY_TTL 覆盖）
-PLACEHOLDER_HOST = 'jsy777'  # 占位/失效视频的跳转域名特征
-RESOLVE_ATTEMPTS = 4         # 遇到占位跳转时的重试次数
+PLACEHOLDER_HOST = ('jsy777', 'jsy666')
+RESOLVE_ATTEMPTS = 4
 RESOLVE_BACKOFF = 0.35
-# 与现有央视频主线路重复（51 路）或纯测试用的分组，默认不输出到订阅里
 SKIP_GROUPS = {'中国/China', '中國/China', '測試頻道_0799'}
-# 分组名包含以下任一关键词时整组丢弃（防上游把成人/测试分组改名后混进来）
 GROUP_BLOCK_KEYWORDS = ('測試', '测试', '成人', '情色', '色情', '福利', '午夜', '寫真', '写真', '18禁', '限制級')
-# 频道名包含以下任一关键词时丢弃（兜底：上游把成人频道混进普通分组时也能拦掉）
-# 注意：不用 "AV"、"SM"、"直播" 这类短词，避免误伤 Travel Channel / HitsMovies / NOW 直播台
 ADULT_KEYWORDS = (
     '成人', '情色', '色情', '倫理', '伦理', '無碼', '无码', '女優', '女优', '寫真', '写真',
     '午夜', '福利', '偷拍', '18+', '18禁', '約炮', '约炮', '探花', '裸', '激情', '私房',
@@ -73,21 +75,31 @@ ADULT_KEYWORDS = (
     'hentai', 'vivid red', 'redlight', 'babes tv', 'barely legal', 'erox', 'extasy',
     '松視', '香蕉台', '驚豔台', '彩虹e台', '潘朵啦',
 )
-# 海外分组关键词（简繁都列上），用于 /overseas.m3u 与海外中转判定
+# 海外分组关键词（简繁都列上）：/overseas.m3u 与海外中转判定
 OVERSEAS_GROUP_KEYWORDS = (
-    '韩国', '韓國', '日本', '马来', '馬來', '印度', '英国', '英國', '泰国', '泰國',
-    '加拿大', '俄罗斯', '俄羅斯', '新加坡',
+    '香港', '港澳台', '港澳', '澳門', '澳门', '台灣', '台湾',
+    '韩国', '韓國', '日本', '美国', '美國', '马来', '馬來', '印度', '英国', '英國',
+    '泰国', '泰國', '加拿大', '俄罗斯', '俄羅斯', '新加坡',
+    '体育', '體育', '影视', '影視', '动漫', '動漫', '少儿', '少兒', '音乐', '音樂',
 )
-DEAD_TTL = 1800.0            # 解析失败（占位视频）后从订阅隐藏的秒数，到期自动恢复重试
-RELAY_TTL = 900.0            # 中转地址登记有效期
+# 母源海外分组白名单 / 黑名单（只作用于 M3U 清单；#genre# 清单不受影响）
+OVERSEAS_GROUP_ALLOW = (
+    '香港', '港澳台', '澳門', '澳门', '日本', '韓國', '韩国', '美国', '美國',
+    '體育', '体育', '影视', '影視', '动漫', '動漫', '少儿', '少兒', '音乐', '音樂',
+    '台灣', '台湾',
+)
+OVERSEAS_GROUP_DENY = (
+    '直播', '赛事回放', '赛事', '日篮', '澳NBL', 'ITV', '咪视界', '内网',
+    'NewTV', 'BestTV', '收藏', ' TG',
+)
+DEAD_TTL = 1800.0
+RELAY_TTL = 900.0
 RELAY_MAX_URLS = 20000
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'huashijie.json')
 
 # ---- CCSH/IPTV 台标与节目单 ----
 CCSH_INDEX_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ccsh_index.json')
-CCSH_EPG_URL = 'https://cdn.jsdelivr.net/gh/CCSH/IPTV@main/e.xml'
-CCSH_LOGO_BASE = 'https://cdn.jsdelivr.net/gh/CCSH/IPTV@main/logo/'
-# 依次尝试的镜像：jsDelivr 对超大仓库有 50MB 限制，部分台标会 403，回退到其他节点与 GitHub 原始地址
+T2S_MAP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 't2s_map.json')
 CCSH_MIRRORS = (
     'https://cdn.jsdelivr.net/gh/CCSH/IPTV@main/',
     'https://fastly.jsdelivr.net/gh/CCSH/IPTV@main/',
@@ -97,33 +109,54 @@ CCSH_MIRRORS = (
 LOGO_TIMEOUT = 6.0
 LOGO_MAX_BYTES = 4 * 1024 * 1024
 LOGO_MEM_MAX_BYTES = 32 * 1024 * 1024
+LOGO_FAIL_TTL = 6 * 3600.0     # 台标 404 后冷静期，避免反复回源
 EPG_TIMEOUT = 20.0
 EPG_MAX_BYTES = 16 * 1024 * 1024
-EPG_TTL = 1800.0             # 节目单缓存 30 分钟（CCSH 每天更新）
-EPG_RETRY_COOLDOWN = 300.0   # 拉取失败后保留旧缓存，5 分钟后再试
+EPG_GZ_MAX_BYTES = 10 * 1024 * 1024
+EPG_TTL = 1800.0
+EPG_RETRY_COOLDOWN = 300.0
+EPG_WINDOW_PAST = 2 * 3600.0
+EPG_WINDOW_FUTURE = 48 * 3600.0
+# (源标识, 地址, 优先级)：数字越小越优先；ccsh 地址为空表示走 CCSH_MIRRORS
+EPG_SOURCES = (
+    ('hk', 'https://epg.pw/xmltv/epg_HK.xml.gz', 0),
+    ('tw', 'https://epg.pw/xmltv/epg_TW.xml.gz', 1),
+    ('ccsh', '', 2),
+    ('cn', 'https://epg.pw/xmltv/epg_CN.xml.gz', 3),
+    ('sg', 'https://epg.pw/xmltv/epg_SG.xml.gz', 4),
+    ('my', 'https://epg.pw/xmltv/epg_MY.xml.gz', 5),
+    ('jp', 'https://epg.pw/xmltv/epg_JP.xml.gz', 6),
+)
+EPG_PREFIX = {'hk': 'hk_', 'tw': 'tw_', 'ccsh': '', 'cn': 'cn_', 'sg': 'sg_', 'my': 'my_', 'jp': 'jp_'}
 
 _lock = threading.Lock()
 _catalog = []            # [{'name','channels':[{'slug','name','url','logo','epg'}]}]
 _catalog_at = 0.0
 _catalog_failed_at = 0.0
-_play_cache = {}         # slug -> (url, fetched_at)
-_dead = {}               # slug -> 过期时间戳（无信号/占位，暂时从订阅隐藏）
-_refreshing = False      # 后台刷新目录中的标记
-_slug_index = {}         # slug -> (channel_name, group_name, url, logo_file, epg_id)
+_play_cache = {}
+_dead = {}
+_refreshing = False
+_slug_index = {}         # slug -> (name, group, url, logo_file, epg_id, source_logo)
 _last_error = ''
-_loaded_source = ''
 _filtered_stats = {'groups': 0, 'channels': 0}
-_opener_cache = {}       # proxy_key -> opener
-_relay_urls = {}         # token -> (url, expires_at, use_proxy)
+_opener_cache = {}
+_relay_urls = {}
 _relay_lock = threading.Lock()
-_relay_pl_cache = {}     # (slug, proto, host) -> (text, fetched_at)
-_ccsh_index = None       # {频道名: {'logo': 文件名, 'epg': id, 'epg_name': 名称}}
-_cache_dir = ''          # 台标/节目单磁盘缓存目录（主程序按 data_dir 设置）
-_logo_mem = collections.OrderedDict()   # slug -> png bytes（LRU）
+_relay_pl_cache = {}
+_ccsh_index = None
+_ccsh_norm_index = None
+_t2s = None
+_cache_dir = ''
+_logo_mem = collections.OrderedDict()
 _logo_mem_bytes = 0
+_logo_fail_until = {}
 _epg_mem = None          # (xml bytes, fetched_at)
 _epg_fetch_lock = threading.Lock()
 _epg_refreshing = False
+_epg_raw = {}            # source -> (xml bytes, fetched_at)
+_epg_by_slug = {}        # slug -> 带前缀的 EPG id
+_slug_map = None         # 归一化频道名 -> slug（持久化）
+_epg_map = None          # 归一化频道名 -> {'src','cid','name'}（持久化）
 
 
 class HsjError(RuntimeError):
@@ -131,7 +164,7 @@ class HsjError(RuntimeError):
 
 
 def _config():
-    """返回 (清单地址, token)；未配置时返回 (None, '')。"""
+    """返回 (清单地址, token)；未配置时返回 (None, '')。门槛逻辑保持原样。"""
     full = os.environ.get('YSP_HSJ_URL', '').strip()
     token = os.environ.get('YSP_HSJ_TOKEN', '').strip()
     if not full and os.path.exists(CONFIG_FILE):
@@ -152,6 +185,26 @@ def _config():
 def enabled():
     url, _ = _config()
     return bool(url)
+
+
+def _source_url():
+    """实际拉取的 M3U 清单地址；与 token 门槛解耦，但只有 enabled() 为真才会被调用。"""
+    custom = os.environ.get('YSP_HSJ_SOURCE', '').strip()
+    if custom.startswith(('http://', 'https://')):
+        return custom
+    full = os.environ.get('YSP_HSJ_URL', '').strip()
+    if full.startswith(('http://', 'https://')) and 'hsj_live.php' not in full:
+        return full
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, encoding='utf-8') as stream:
+                data = json.load(stream)
+            source = str(data.get('source') or '').strip()
+            if source.startswith(('http://', 'https://')):
+                return source
+        except (OSError, ValueError):
+            pass
+    return DEFAULT_SOURCE_URL
 
 
 def _play_ttl():
@@ -190,19 +243,128 @@ def _slug(group, name):
     return 'hsj_' + digest[:10]
 
 
+def _persist_path(filename):
+    return os.path.join(_cache_dir, filename) if _cache_dir else ''
+
+
+def _load_json_map(filename):
+    path = _persist_path(filename)
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding='utf-8') as stream:
+            data = json.load(stream)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_json_map(filename, data):
+    path = _persist_path(filename)
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as stream:
+            json.dump(data, stream, ensure_ascii=False, separators=(',', ':'))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def set_cache_dir(path):
-    """设置台标/节目单磁盘缓存目录（主程序传入 <data_dir>/hsj-cache）。"""
-    global _cache_dir
+    """设置台标/节目单/映射缓存目录（主程序传入 <data_dir>/hsj-cache）。"""
+    global _cache_dir, _slug_map, _epg_map
     _cache_dir = path or ''
     if _cache_dir:
         try:
             os.makedirs(_cache_dir, exist_ok=True)
         except OSError:
             _cache_dir = ''
+    _slug_map = _load_json_map('hsj-slug-map.json')
+    _epg_map = _load_json_map('hsj-epg-map.json')
+
+
+# ---- 频道名归一化（繁简 / 噪声 / 品牌） ----
+_PAREN_RE = re.compile(r'[（(][^）)]{0,40}[）)]')
+_NOISE_RE = re.compile(
+    r'[\s\u3000\-—_·.,:;!?()\[\]{}<>《》「」『』【】/\\|&+*~@#^"\'\u200b-\u200f\ufe0f\U0001F000-\U0001FAFF]+',
+    re.UNICODE,
+)
+_NORM_DROP = (
+    '高清', '標清', '标清', '频道', '頻道', '電視台', '电视台', '衛視', '卫视',
+    '国际', '國際', '亞洲', '亚洲', 'hd', 'sd', 'fhd', 'uhd', '4k', '8k',
+    'tv', 'channel', 'television', '官方', '體育', '体育', '有限公司',
+)
+_NORM_SUFFIX = ('台', '臺', '頻道', '频道', '卫视', '衛視', '电视', '電視')
+_ALIAS = {
+    '无线': 'tvb', '無綫': 'tvb', '凤凰': 'phoenixtv', '鳳凰': 'phoenixtv',
+    '中视': 'ctv', '中視': 'ctv', '华视': 'cts', '華視': 'cts',
+    '台视': 'ttv', '台視': 'ttv', '民视': 'ftv', '民視': 'ftv',
+    '东森': 'ettv', '東森': 'ettv', '三立': 'set', '中天': 'cti',
+    '纬来': 'vl', '緯來': 'vl', '靖天': 'sky', '龙华': 'ltv', '龍華': 'ltv',
+    '八大': 'gtv', '爱尔达': 'elta', '愛爾達': 'elta',
+    '公视': 'pts', '公視': 'pts', '镜电视': 'mirror', '鏡電視': 'mirror',
+}
+_BRAND_RE = re.compile(r'([\u4e00-\u9fff]{2,4}|[a-z]{2,})')
+
+
+def _t2s_map():
+    global _t2s
+    if _t2s is not None:
+        return _t2s
+    data = {}
+    try:
+        with open(T2S_MAP_FILE, encoding='utf-8') as stream:
+            loaded = json.load(stream)
+        if isinstance(loaded, dict):
+            data = loaded
+    except (OSError, ValueError):
+        pass
+    _t2s = data
+    return data
+
+
+def _to_simplified(text):
+    table = _t2s_map()
+    return ''.join(table.get(ch, ch) for ch in text)
+
+
+def _norm_key(text, loose=False, alias=False):
+    s = unicodedata.normalize('NFKC', text or '')
+    s = _PAREN_RE.sub('', s)
+    s = _to_simplified(s).casefold()
+    s = _NOISE_RE.sub('', s)
+    if loose:
+        for token in _NORM_DROP:
+            s = s.replace(token, '')
+        for token in _NORM_SUFFIX:
+            if s.endswith(token) and len(s) > len(token) + 1:
+                s = s[:-len(token)]
+    if alias:
+        for key, value in _ALIAS.items():
+            if s.startswith(key) and len(s) > len(key):
+                s = value + s[len(key):]
+                break
+    return s
+
+
+def _brand(text):
+    m = _BRAND_RE.match(text or '')
+    return m.group(1) if m else ''
+
+
+def _brand_ok(left, right):
+    a, b = _brand(left), _brand(right)
+    if not a or not b or a == b:
+        return True
+    if len(a) >= 2 and len(b) >= 2 and (a.startswith(b) or b.startswith(a)):
+        return True
+    return False
 
 
 def _ccsh_map():
-    """加载随仓库打包的 CCSH 匹配表（频道名 -> 台标文件名 / EPG id）。"""
     global _ccsh_index
     if _ccsh_index is not None:
         return _ccsh_index
@@ -219,12 +381,26 @@ def _ccsh_map():
     return data
 
 
-def _meta_for(name):
-    """按频道名取匹配表里的 (台标文件名, EPG id)，没有则返回 ('', '')。"""
-    entry = _ccsh_map().get(name)
-    if not entry:
-        return '', ''
-    return str(entry.get('logo') or ''), str(entry.get('epg') or '')
+def _ccsh_norm_map():
+    global _ccsh_norm_index
+    if _ccsh_norm_index is None:
+        index = {}
+        for name, entry in _ccsh_map().items():
+            for key in (_norm_key(name), _norm_key(name, True), _norm_key(name, True, True)):
+                if key:
+                    index.setdefault(key, entry)
+        _ccsh_norm_index = index
+    return _ccsh_norm_index
+
+
+def _meta_for(name, source_logo=''):
+    """返回 (台标文件名或URL, EPG id, 源台标URL)；EPG 命中由 EPG 刷新阶段补全。"""
+    entry = _ccsh_map().get(name) or _ccsh_norm_map().get(_norm_key(name, True))
+    logo = str((entry or {}).get('logo') or '')
+    epg = str((entry or {}).get('epg') or '')
+    if not logo and source_logo:
+        logo = source_logo
+    return logo, epg, source_logo
 
 
 # 国内清单与解析固定直连（忽略系统代理环境变量），海外中转才按需走 YSP_HSJ_PROXY
@@ -261,7 +437,7 @@ def _fetch_list(url):
     req = urllib.request.Request(url, headers={'User-Agent': UA})
     try:
         with _direct_opener.open(req, timeout=TIMEOUT) as resp:
-            raw = resp.read()
+            raw = resp.read(32 * 1024 * 1024)
     except Exception as exc:
         raise HsjError('%s: %s' % (type(exc).__name__, exc)) from None
     text = None
@@ -273,7 +449,7 @@ def _fetch_list(url):
             continue
     if not text:
         raise HsjError('list decode failed')
-    if '#genre#' not in text:
+    if '#genre#' not in text and '#EXTM3U' not in text[:2048]:
         raise HsjError('list format unexpected')
     return text
 
@@ -292,8 +468,14 @@ def _group_blocked(group_name):
     return any(k in group_name for k in GROUP_BLOCK_KEYWORDS)
 
 
+def _overseas_group_allowed(group_name):
+    low = group_name.lower()
+    if any(k.lower() in low for k in OVERSEAS_GROUP_DENY):
+        return False
+    return any(k in group_name for k in OVERSEAS_GROUP_ALLOW)
+
+
 def _channel_blocked(channel_name):
-    """频道名是否命中成人/敏感关键词（内置词表 + 环境变量 YSP_HSJ_BLOCK 追加）。"""
     low = channel_name.lower()
     for kw in ADULT_KEYWORDS:
         if kw in low:
@@ -304,7 +486,49 @@ def _channel_blocked(channel_name):
     return False
 
 
+def _stable_slug(group, name):
+    """归一化频道名复用旧 slug；上游改名后订阅地址不失效。
+
+    同一频道可能出现在多个分组（多线路）。以「归一化频道名 + 分组」为主键，
+    同名不同组时落到复合键，避免两个频道共用一个 slug 导致后者在索引里丢失。
+    """
+    global _slug_map
+    key = _norm_key(name, True)
+    base = _slug(group, name)
+    if not key:
+        return base
+    if _slug_map is None:
+        _slug_map = _load_json_map('hsj-slug-map.json')
+    record = _slug_map.get(key)
+    if isinstance(record, dict) and record.get('name') == name and record.get('group') == group:
+        return str(record.get('slug') or base)
+    # 同一归一化名下的其他写法（繁简/空格/横杠）各占一条线路，必须各自有独立 slug，
+    # 否则 _slug_index 会互相覆盖，导致订阅里出现两条指向同一失效线路的重复条目。
+    exact_key = key + '|' + base
+    other = _slug_map.get(exact_key)
+    if isinstance(other, dict) and other.get('slug'):
+        return str(other['slug'])
+    if not isinstance(record, dict):
+        _slug_map[key] = {'slug': base, 'name': name, 'group': group}
+    _slug_map[exact_key] = {'slug': base, 'name': name, 'group': group}
+    _save_json_map('hsj-slug-map.json', _slug_map)
+    return base
+
+
+def _make_channel(group, name, url, source_logo=''):
+    logo, epg, src_logo = _meta_for(name, source_logo)
+    return {
+        'slug': _stable_slug(group, name),
+        'name': name,
+        'url': url,
+        'logo': logo,
+        'epg': epg,
+        'source_logo': src_logo,
+    }
+
+
 def _parse_list(text):
+    """旧版 #genre# 纯文本清单（兼容自定义 YSP_HSJ_SOURCE）。"""
     groups, current = [], None
     skipped = {'groups': 0, 'channels': 0}
     for line in text.splitlines():
@@ -329,17 +553,9 @@ def _parse_list(text):
         if _channel_blocked(name):
             skipped['channels'] += 1
             continue
-        # 分类内同名去重，保留第一条
         if any(ch['name'] == name for ch in current['channels']):
             continue
-        logo, epg = _meta_for(name)
-        current['channels'].append({
-            'slug': _slug(current['name'], name),
-            'name': name,
-            'url': url,
-            'logo': logo,
-            'epg': epg,
-        })
+        current['channels'].append(_make_channel(current['name'], name, url))
     groups = [g for g in groups if g['channels']]
     if not groups:
         raise HsjError('no channels parsed')
@@ -348,10 +564,63 @@ def _parse_list(text):
     return groups
 
 
+def _parse_m3u(text):
+    """母源 M3U：#EXTINF + group-title，只保留海外分组。"""
+    lines = text.splitlines()
+    groups, by_name = [], {}
+    skipped = {'groups': 0, 'channels': 0}
+    blocked_groups = set()
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if not s.startswith('#EXTINF'):
+            continue
+        m_group = re.search(r'group-title="([^"]*)"', s)
+        group = m_group.group(1).strip() if m_group else ''
+        name = s.split(',', 1)[1].strip() if ',' in s else ''
+        m_logo = re.search(r'tvg-logo="([^"]*)"', s)
+        source_logo = m_logo.group(1).strip() if m_logo else ''
+        url = ''
+        for j in range(i + 1, min(i + 5, len(lines))):
+            nxt = lines[j].strip()
+            if nxt.startswith('#'):
+                continue
+            if nxt.startswith(('http://', 'https://')):
+                url = nxt
+            break
+        if not group or not name or not url:
+            continue
+        if _group_blocked(group) or not _overseas_group_allowed(group):
+            if group not in blocked_groups:
+                blocked_groups.add(group)
+                skipped['groups'] += 1
+            continue
+        if _channel_blocked(name):
+            skipped['channels'] += 1
+            continue
+        if group not in by_name:
+            by_name[group] = {'name': group, 'channels': []}
+            groups.append(by_name[group])
+        if any(ch['name'] == name for ch in by_name[group]['channels']):
+            continue
+        by_name[group]['channels'].append(_make_channel(group, name, url, source_logo))
+    groups = [g for g in groups if g['channels']]
+    if not groups:
+        raise HsjError('no channels parsed')
+    global _filtered_stats
+    _filtered_stats = skipped
+    return groups
+
+
+def _parse_catalog(text):
+    if '#EXTM3U' in text[:2048]:
+        return _parse_m3u(text)
+    return _parse_list(text)
+
+
 def _refresh_now(url, now):
     global _catalog, _catalog_at, _catalog_failed_at, _last_error, _slug_index, _refreshing
     try:
-        groups = _parse_list(_fetch_list(url))
+        groups = _parse_catalog(_fetch_list(url))
     except HsjError as exc:
         with _lock:
             _catalog_failed_at = now
@@ -362,7 +631,8 @@ def _refresh_now(url, now):
     for group in groups:
         for ch in group['channels']:
             index[ch['slug']] = (
-                ch['name'], group['name'], ch['url'], ch.get('logo', ''), ch.get('epg', ''),
+                ch['name'], group['name'], ch['url'], ch.get('logo', ''),
+                ch.get('epg', ''), ch.get('source_logo', ''),
             )
     with _lock:
         _catalog = groups
@@ -375,16 +645,11 @@ def _refresh_now(url, now):
 
 
 def catalog(force=False):
-    """返回分组后的频道目录。
-
-    - 有缓存且未过期：直接返回；
-    - 有缓存但已过期：立即返回旧目录，同时后台线程刷新（请求路径永不阻塞）；
-    - 无缓存（首次/启动预热）：同步拉取一次，失败返回空列表。
-    """
+    """返回分组后的频道目录；过期时先给旧目录，后台刷新，请求路径永不阻塞。"""
     global _refreshing
-    url, _ = _config()
-    if not url:
+    if not enabled():
         return []
+    url = _source_url()
     now = time.time()
     with _lock:
         cached = _catalog
@@ -405,23 +670,46 @@ def catalog(force=False):
     return _refresh_now(url, now)
 
 
+def _looks_like_stream(head, content_type, url):
+    """判断 200 响应体是否是可直接播放的流（而非 HTML 错误页）。"""
+    low = (content_type or '').lower()
+    if 'html' in low or 'json' in low or 'xml' in low:
+        return False
+    if 'video/' in low or 'audio/' in low or 'mpegurl' in low or 'octet-stream' in low:
+        return True
+    h = (head or b'').lstrip()
+    if h.startswith(b'#EXTM3U') or h.startswith(b'FLV'):
+        return True
+    if len(h) >= 376 and h[0] == 0x47 and h[188] == 0x47:
+        return True
+    path = urllib.parse.urlsplit(url or '').path.lower()
+    return bool(h) and path.endswith(('.m3u8', '.ts', '.flv', '.mp4'))
+
+
 def _resolve_once(channel_url):
-    """请求一次播放地址，返回 302 Location；遇到占位视频或失败返回空串。"""
+    """请求一次播放地址，返回 (地址, 是否直连)；占位视频或失败返回 ('', False)。"""
     try:
-        resp = _direct_no_redirect.open(urllib.request.Request(channel_url, headers={'User-Agent': UA}), timeout=TIMEOUT)
+        resp = _direct_no_redirect.open(
+            urllib.request.Request(channel_url, headers={'User-Agent': UA}), timeout=TIMEOUT
+        )
         location = resp.headers.get('Location') or ''
+        if not location:
+            head = resp.read(1024)
+            ctype = resp.headers.get('Content-Type') or ''
+            direct = channel_url if _looks_like_stream(head, ctype, channel_url) else ''
+            resp.close()
+            return direct, bool(direct)
     except urllib.error.HTTPError as exc:
         location = exc.headers.get('Location') or ''
     except Exception:
-        return ''
+        return '', False
     host = (urllib.parse.urlsplit(location).hostname or '').lower()
-    if not host or PLACEHOLDER_HOST in host:
-        return ''
-    return location
+    if not host or any(k in host for k in PLACEHOLDER_HOST):
+        return '', False
+    return location, False
 
 
 def is_dead(slug):
-    """该频道是否处于“无信号”隐藏期（到期自动恢复）。"""
     with _lock:
         expiry = _dead.get(slug)
         if not expiry:
@@ -433,7 +721,7 @@ def is_dead(slug):
 
 
 def resolve(slug):
-    """把 hsj_ 频道解析成真实 m3u8；占位跳转时自动重试，失败则标记无信号并回退旧地址。"""
+    """把 hsj_ 频道解析成可直接播放的地址（兼容 302 / 明文 m3u8 / 直连 TS-FLV）。"""
     global _last_error
     if not _slug_index:
         catalog()
@@ -447,7 +735,7 @@ def resolve(slug):
         return cached[0]
     channel_url = entry[2]
     for attempt in range(RESOLVE_ATTEMPTS):
-        location = _resolve_once(channel_url)
+        location, _direct = _resolve_once(channel_url)
         if location:
             with _lock:
                 _play_cache[slug] = (location, now)
@@ -478,7 +766,6 @@ def group_of(slug):
 
 
 def should_relay(slug):
-    """该频道是否走网关中转：海外分组默认中转，国内分组直连 302。"""
     mode = _relay_mode()
     if mode == 'off':
         return False
@@ -560,7 +847,6 @@ def relay_playlist(slug, proto, host):
 
 
 def relay_segment(token):
-    """按中转令牌取回分片；令牌只来自已解析的上游播放列表。"""
     now = time.time()
     with _relay_lock:
         entry = _relay_urls.get(token)
@@ -586,19 +872,25 @@ def _channel_entry(slug):
 
 
 def logo_of(slug):
-    """该频道在 CCSH 台标库里的文件名；未匹配返回空串。"""
     entry = _channel_entry(slug)
     return entry[3] if entry else ''
 
 
+def source_logo_of(slug):
+    entry = _channel_entry(slug)
+    return entry[5] if entry and len(entry) > 5 else ''
+
+
 def epg_of(slug):
-    """该频道在 CCSH e.xml 里的 EPG id；未匹配返回空串。"""
+    with _lock:
+        dynamic = _epg_by_slug.get(slug)
+    if dynamic:
+        return dynamic
     entry = _channel_entry(slug)
     return entry[4] if entry else ''
 
 
 def _http_get(url, timeout, max_bytes):
-    """下载单个资源；任何异常（403/404/超时/超限）都返回 None。"""
     req = urllib.request.Request(url, headers={'User-Agent': UA})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -637,10 +929,22 @@ def _logo_to_mem(slug, data):
             _logo_mem_bytes -= len(dropped)
 
 
+def _logo_failed(slug):
+    with _lock:
+        expiry = _logo_fail_until.get(slug)
+        return bool(expiry and expiry > time.time())
+
+
+def _mark_logo_failed(slug):
+    with _lock:
+        _logo_fail_until[slug] = time.time() + LOGO_FAIL_TTL
+
+
 def logo_bytes(slug):
-    """返回频道台标 PNG 字节；无匹配或拉取失败返回 None。内存 + 磁盘缓存，多镜像回退。"""
+    """返回频道台标 PNG 字节；CCSH 优先，母源自带 tvg-logo 兜底，失败有冷静期。"""
     filename = logo_of(slug)
-    if not filename:
+    source_logo = source_logo_of(slug)
+    if not filename and not source_logo:
         return None
     data = _logo_from_mem(slug)
     if data:
@@ -655,9 +959,16 @@ def logo_bytes(slug):
                 return data
         except OSError:
             pass
-    quoted = urllib.parse.quote(filename)
-    for base in CCSH_MIRRORS:
-        data = _http_get(base + 'logo/' + quoted, LOGO_TIMEOUT, LOGO_MAX_BYTES)
+    if _logo_failed(slug):
+        return None
+    candidates = []
+    if filename and not filename.startswith(('http://', 'https://')):
+        quoted = urllib.parse.quote(filename)
+        candidates.extend(base + 'logo/' + quoted for base in CCSH_MIRRORS)
+    if source_logo.startswith(('http://', 'https://')):
+        candidates.append(source_logo)
+    for url in candidates:
+        data = _http_get(url, LOGO_TIMEOUT, LOGO_MAX_BYTES)
         if data and data.startswith(b'\x89PNG'):
             _logo_to_mem(slug, data)
             if path:
@@ -670,6 +981,7 @@ def logo_bytes(slug):
                 except OSError:
                     pass
             return data
+    _mark_logo_failed(slug)
     return None
 
 
@@ -684,12 +996,188 @@ def _epg_valid(data):
     return b'<tv' in head and (b'<channel' in head or b'<programme' in head)
 
 
-def _epg_fetch_remote():
-    for base in CCSH_MIRRORS:
-        data = _http_get(base + 'e.xml', EPG_TIMEOUT, EPG_MAX_BYTES)
-        if _epg_valid(data):
-            return data
-    return None
+def _epg_source_data(src, url):
+    """拉取并解压单个 EPG 源；成功写入内存缓存，失败回退上一次成功结果。"""
+    now = time.time()
+    with _lock:
+        cached = _epg_raw.get(src)
+    if cached and now - cached[1] < EPG_TTL * 2:
+        return cached[0]
+    if src == 'ccsh':
+        data = None
+        for base in CCSH_MIRRORS:
+            data = _http_get(base + 'e.xml', EPG_TIMEOUT, EPG_MAX_BYTES)
+            if _epg_valid(data):
+                break
+            data = None
+    else:
+        raw = _http_get(url, EPG_TIMEOUT, EPG_GZ_MAX_BYTES)
+        data = None
+        if raw:
+            try:
+                data = gzip.decompress(raw)
+            except OSError:
+                data = None
+            if not _epg_valid(data):
+                data = None
+    if data:
+        with _lock:
+            _epg_raw[src] = (data, now)
+        return data
+    return cached[0] if cached else None
+
+
+def _epg_index(data):
+    idx = {}
+    text = data.decode('utf-8', 'replace')
+    for m in re.finditer(r'<channel\s+id="([^"]+)"[^>]*>(.*?)</channel>', text, re.S):
+        cid, body = m.group(1), m.group(2)
+        names = []
+        for d in re.findall(r'<display-name[^>]*>(.*?)</display-name>', body, re.S)[:4]:
+            name = re.sub(r'<[^>]+>', '', d).strip()
+            if name:
+                names.append(name)
+        idx[cid] = names
+    return idx
+
+
+def _epg_match(name, entries):
+    cand = []
+    for loose, alias in ((False, False), (True, False), (True, True)):
+        key = _norm_key(name, loose, alias)
+        if key in entries:
+            cand = list(entries[key])
+            break
+    if not cand:
+        key = _norm_key(name, True)
+        best, score = [], 0.0
+        for entry_key, values in entries.items():
+            if abs(len(entry_key) - len(key)) > 4:
+                continue
+            if not _brand_ok(key, entry_key):
+                continue
+            ratio = difflib.SequenceMatcher(None, key, entry_key).ratio()
+            if ratio > score:
+                best, score = values, ratio
+        if best and score >= 0.78:
+            cand = best
+    if not cand:
+        return None
+    kind_prio = {'exact': 0, 'alias': 1, 'loose': 2, 'fuzzy': 3}
+    pick = sorted(cand, key=lambda x: (x[0], kind_prio.get(x[4], 9)))[0]
+    return pick[1], pick[2], pick[3]
+
+
+def _epg_time_in_window(start, stop):
+    try:
+        tz = datetime.timezone(datetime.timedelta(hours=8))
+        st = datetime.datetime.strptime(start[:14], '%Y%m%d%H%M%S').replace(tzinfo=tz).timestamp()
+        et = datetime.datetime.strptime(stop[:14], '%Y%m%d%H%M%S').replace(tzinfo=tz).timestamp()
+        now = time.time()
+        return et >= now - EPG_WINDOW_PAST and st <= now + EPG_WINDOW_FUTURE
+    except (ValueError, TypeError):
+        return True
+
+
+def _epg_build():
+    """拉取七源 EPG → 自动匹配目录频道 → 裁剪合并成单个 XML。"""
+    global _catalog, _slug_index, _epg_by_slug, _epg_map
+    if not _catalog:
+        catalog()
+    entries = collections.defaultdict(list)
+    source_ids = {}
+    raw_text = {}
+    for src, url, prio in EPG_SOURCES:
+        data = _epg_source_data(src, url)
+        if not data:
+            continue
+        idx = _epg_index(data)
+        source_ids[src] = set(idx)
+        raw_text[src] = data.decode('utf-8', 'replace')
+        for cid, names in idx.items():
+            prefix = EPG_PREFIX.get(src, '')
+            for display in names:
+                for loose in (False, True):
+                    key = _norm_key(display, loose)
+                    if key:
+                        entries[key].append((prio, src, cid, display, 'exact' if not loose else 'loose'))
+                alias_key = _norm_key(display, True, True)
+                if alias_key != _norm_key(display, True):
+                    entries[alias_key].append((prio, src, cid, display, 'alias'))
+    if not entries:
+        raise HsjError('no EPG source available')
+
+    if _epg_map is None:
+        _epg_map = _load_json_map('hsj-epg-map.json')
+    by_slug = {}
+    used_ids = collections.defaultdict(set)
+    changed = False
+    with _lock:
+        groups = [{'name': g['name'], 'channels': list(g['channels'])} for g in _catalog]
+        index = dict(_slug_index)
+    for group in groups:
+        for ch in group['channels']:
+            slug = ch['slug']
+            name = ch['name']
+            key = _norm_key(name, True)
+            cached = _epg_map.get(key) if key else None
+            pick = None
+            if isinstance(cached, dict) and cached.get('src') in source_ids:
+                if cached.get('cid') in source_ids[cached['src']]:
+                    pick = (cached['src'], cached['cid'], cached.get('name') or name)
+            if not pick:
+                original = ch.get('epg') or ''
+                if original and 'ccsh' in source_ids and original in source_ids['ccsh']:
+                    pick = ('ccsh', original, name)
+                else:
+                    matched = _epg_match(name, entries)
+                    if matched:
+                        pick = matched
+            if not pick:
+                by_slug[slug] = ''
+                continue
+            src, cid, display = pick
+            epg_id = EPG_PREFIX.get(src, '') + cid
+            by_slug[slug] = epg_id
+            used_ids[src].add(cid)
+            ch['epg'] = epg_id
+            entry = index.get(slug)
+            if entry:
+                index[slug] = (entry[0], entry[1], entry[2], entry[3], epg_id, entry[5])
+            if key and cached != {'src': src, 'cid': cid, 'name': display}:
+                _epg_map[key] = {'src': src, 'cid': cid, 'name': display}
+                changed = True
+    if changed:
+        _save_json_map('hsj-epg-map.json', _epg_map)
+    with _lock:
+        _catalog = groups
+        _slug_index = index
+        _epg_by_slug = by_slug
+
+    out = ['<?xml version="1.0" encoding="UTF-8"?>', '<tv generator-info-name="ysp-hsj-merged">']
+    for src, _url, _prio in EPG_SOURCES:
+        text = raw_text.get(src)
+        ids = used_ids.get(src)
+        if not text or not ids:
+            continue
+        prefix = EPG_PREFIX.get(src, '')
+        chan_re = re.compile(r'<channel\s+id="([^"]+)"[^>]*>.*?</channel>', re.S)
+        prog_re = re.compile(r'<programme\s+channel="([^"]+)"[^>]*>.*?</programme>', re.S)
+        for m in chan_re.finditer(text):
+            if m.group(1) in ids:
+                out.append(m.group(0).replace('id="%s"' % m.group(1), 'id="%s%s"' % (prefix, m.group(1)), 1))
+        for m in prog_re.finditer(text):
+            cid = m.group(1)
+            if cid not in ids:
+                continue
+            block = m.group(0)
+            sm = re.search(r'\bstart="([^"]+)"', block)
+            em = re.search(r'\bstop="([^"]+)"', block)
+            if sm and em and not _epg_time_in_window(sm.group(1), em.group(1)):
+                continue
+            out.append(block.replace('channel="%s"' % cid, 'channel="%s%s"' % (prefix, cid), 1))
+    out.append('</tv>')
+    return '\n'.join(out).encode('utf-8')
 
 
 def _epg_save_disk(data):
@@ -715,7 +1203,11 @@ def _epg_refresh():
                 cached = _epg_mem
             if cached and time.time() - cached[1] < EPG_TTL:
                 return cached[0]
-            data = _epg_fetch_remote()
+            data = None
+            try:
+                data = _epg_build()
+            except HsjError:
+                data = None
             if data:
                 now = time.time()
                 with _lock:
@@ -733,7 +1225,7 @@ def _epg_refresh():
 
 
 def epg_xml():
-    """返回 CCSH 节目单 XML 字节；优先内存/磁盘缓存，过期后台刷新，拉取失败回退旧缓存。"""
+    """返回合并节目单 XML；优先内存/磁盘缓存，过期后台刷新，失败回退旧缓存。"""
     global _epg_mem, _epg_refreshing
     now = time.time()
     with _lock:
@@ -747,7 +1239,7 @@ def epg_xml():
                     data = stream.read(EPG_MAX_BYTES + 1)
                 if _epg_valid(data):
                     with _lock:
-                        _epg_mem = (data, 0.0)  # 磁盘缓存先返回，同时触发后台刷新
+                        _epg_mem = (data, 0.0)
                     cached = _epg_mem
                     need_refresh = True
             except OSError:
@@ -811,4 +1303,3 @@ def status():
             'relay_urls': relay_urls,
             'last_error': _last_error,
         }
-

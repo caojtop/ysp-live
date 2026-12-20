@@ -47,8 +47,8 @@ def main():
     base = args.base_url.rstrip("/")
     op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with op.open(base+"/health", timeout=8) as response:
-        if json.load(response).get("version") != "20261219j":
-            ap.error("测试端口运行的不是 20261219j")
+        if json.load(response).get("version") != "20261220a":
+            ap.error("测试端口运行的不是 20261220a")
     with op.open(base+"/all.m3u", timeout=8) as response:
         urls = [line.strip() for line in response.read().decode().splitlines()
                 if line.startswith(base+"/") and line.endswith(".m3u8")]
