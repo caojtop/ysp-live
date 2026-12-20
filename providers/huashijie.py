@@ -43,6 +43,7 @@ import datetime
 import difflib
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -90,7 +91,7 @@ OVERSEAS_GROUP_ALLOW = (
 )
 OVERSEAS_GROUP_DENY = (
     '直播', '赛事回放', '赛事', '日篮', '澳NBL', 'ITV', '咪视界', '内网',
-    'NewTV', 'BestTV', '收藏', ' TG',
+    'NewTV', 'BestTV', '收藏', ' TG', '香港超',
 )
 DEAD_TTL = 1800.0
 RELAY_TTL = 900.0
@@ -113,10 +114,10 @@ LOGO_FAIL_TTL = 6 * 3600.0     # 台标 404 后冷静期，避免反复回源
 EPG_TIMEOUT = 20.0
 EPG_MAX_BYTES = 16 * 1024 * 1024
 EPG_GZ_MAX_BYTES = 10 * 1024 * 1024
-EPG_TTL = 1800.0
+EPG_TTL = 6 * 3600.0          # 节目单 6 小时刷新一次，降低小设备负担
 EPG_RETRY_COOLDOWN = 300.0
 EPG_WINDOW_PAST = 2 * 3600.0
-EPG_WINDOW_FUTURE = 48 * 3600.0
+EPG_WINDOW_FUTURE = 24 * 3600.0
 # (源标识, 地址, 优先级)：数字越小越优先；ccsh 地址为空表示走 CCSH_MIRRORS
 EPG_SOURCES = (
     ('hk', 'https://epg.pw/xmltv/epg_HK.xml.gz', 0),
@@ -153,7 +154,6 @@ _logo_fail_until = {}
 _epg_mem = None          # (xml bytes, fetched_at)
 _epg_fetch_lock = threading.Lock()
 _epg_refreshing = False
-_epg_raw = {}            # source -> (xml bytes, fetched_at)
 _epg_by_slug = {}        # slug -> 带前缀的 EPG id
 _slug_map = None         # 归一化频道名 -> slug（持久化）
 _epg_map = None          # 归一化频道名 -> {'src','cid','name'}（持久化）
@@ -329,6 +329,29 @@ def _t2s_map():
 def _to_simplified(text):
     table = _t2s_map()
     return ''.join(table.get(ch, ch) for ch in text)
+
+
+_EMOJI_RE = re.compile(r'[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]')
+_GROUP_TAIL_RE = re.compile(r'[❶❷❸❹❺❻❼❽❾❿]+$')
+
+
+def _clean_group_name(name):
+    """母源分组名去 emoji / [挂梯] / 编号 / 「频道」后缀，输出简洁中文分类。"""
+    s = _EMOJI_RE.sub('', name or '')
+    s = s.replace('[挂梯]', '').replace('【挂梯】', '')
+    s = _GROUP_TAIL_RE.sub('', s).strip()
+    if s.endswith('频道') and len(s) > 2:
+        s = s[:-2]
+    return s or (name or '')
+
+
+def _clean_channel_name(name):
+    """频道名去 emoji、转简体、合并多余空白，便于显示与去重。"""
+    s = unicodedata.normalize('NFKC', name or '')
+    s = _EMOJI_RE.sub('', s)
+    s = _to_simplified(s)
+    s = re.sub(r'\s+', ' ', s).strip()
+    return s or (name or '')
 
 
 def _norm_key(text, loose=False, alias=False):
@@ -565,18 +588,19 @@ def _parse_list(text):
 
 
 def _parse_m3u(text):
-    """母源 M3U：#EXTINF + group-title，只保留海外分组。"""
+    """母源 M3U：#EXTINF + group-title，只保留海外分组并归一化为简洁分类/频道名。"""
     lines = text.splitlines()
     groups, by_name = [], {}
     skipped = {'groups': 0, 'channels': 0}
     blocked_groups = set()
+    seen = collections.defaultdict(set)
     for i, line in enumerate(lines):
         s = line.strip()
         if not s.startswith('#EXTINF'):
             continue
         m_group = re.search(r'group-title="([^"]*)"', s)
-        group = m_group.group(1).strip() if m_group else ''
-        name = s.split(',', 1)[1].strip() if ',' in s else ''
+        raw_group = m_group.group(1).strip() if m_group else ''
+        raw_name = s.split(',', 1)[1].strip() if ',' in s else ''
         m_logo = re.search(r'tvg-logo="([^"]*)"', s)
         source_logo = m_logo.group(1).strip() if m_logo else ''
         url = ''
@@ -587,21 +611,24 @@ def _parse_m3u(text):
             if nxt.startswith(('http://', 'https://')):
                 url = nxt
             break
-        if not group or not name or not url:
+        if not raw_group or not raw_name or not url:
             continue
-        if _group_blocked(group) or not _overseas_group_allowed(group):
-            if group not in blocked_groups:
-                blocked_groups.add(group)
+        if _group_blocked(raw_group) or not _overseas_group_allowed(raw_group):
+            if raw_group not in blocked_groups:
+                blocked_groups.add(raw_group)
                 skipped['groups'] += 1
             continue
+        group = _clean_group_name(raw_group)
+        name = _clean_channel_name(raw_name)
         if _channel_blocked(name):
             skipped['channels'] += 1
             continue
+        if name in seen[group]:
+            continue
+        seen[group].add(name)
         if group not in by_name:
             by_name[group] = {'name': group, 'channels': []}
             groups.append(by_name[group])
-        if any(ch['name'] == name for ch in by_name[group]['channels']):
-            continue
         by_name[group]['channels'].append(_make_channel(group, name, url, source_logo))
     groups = [g for g in groups if g['channels']]
     if not groups:
@@ -996,49 +1023,101 @@ def _epg_valid(data):
     return b'<tv' in head and (b'<channel' in head or b'<programme' in head)
 
 
-def _epg_source_data(src, url):
-    """拉取并解压单个 EPG 源；成功写入内存缓存，失败回退上一次成功结果。"""
-    now = time.time()
-    with _lock:
-        cached = _epg_raw.get(src)
-    if cached and now - cached[1] < EPG_TTL * 2:
-        return cached[0]
+def _epg_source_raw(src, url):
+    """下载单个 EPG 源的原始字节：gz 源保持压缩态，内存占用远小于解压后。"""
     if src == 'ccsh':
-        data = None
         for base in CCSH_MIRRORS:
             data = _http_get(base + 'e.xml', EPG_TIMEOUT, EPG_MAX_BYTES)
             if _epg_valid(data):
-                break
-            data = None
-    else:
-        raw = _http_get(url, EPG_TIMEOUT, EPG_GZ_MAX_BYTES)
-        data = None
-        if raw:
-            try:
-                data = gzip.decompress(raw)
-            except OSError:
-                data = None
-            if not _epg_valid(data):
-                data = None
-    if data:
-        with _lock:
-            _epg_raw[src] = (data, now)
-        return data
-    return cached[0] if cached else None
+                return data, False
+        return None, False
+    raw = _http_get(url, EPG_TIMEOUT, EPG_GZ_MAX_BYTES)
+    if not raw:
+        return None, True
+    return raw, True
 
 
-def _epg_index(data):
+_PROG_CH_BYTES_RE = re.compile(rb'<programme\s+channel="([^"]+)"')
+
+
+def _iter_epg_blocks(raw, is_gz, open_tag, close_tag):
+    """按 XML 块产出 bytes 片段：大块缓冲 + bytes.find，避免逐行 Python 开销。"""
+    try:
+        stream = gzip.GzipFile(fileobj=io.BytesIO(raw)) if is_gz else io.BytesIO(raw)
+    except Exception:
+        return
+    buf = b''
+    eof = False
+    try:
+        with stream:
+            while True:
+                if not eof:
+                    chunk = stream.read(1 << 18)
+                    if chunk:
+                        buf += chunk
+                    else:
+                        eof = True
+                pos = 0
+                while True:
+                    i = buf.find(open_tag, pos)
+                    if i < 0:
+                        # 不再有起始标签：只保留可能被块边界截断的标签前缀
+                        keep = len(open_tag) - 1
+                        buf = buf[-keep:] if len(buf) > keep else buf
+                        break
+                    j = buf.find(close_tag, i)
+                    if j < 0:
+                        buf = buf[i:]
+                        break
+                    j += len(close_tag)
+                    yield buf[i:j]
+                    pos = j
+                if eof:
+                    return
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def _epg_channel_index(raw, is_gz, prefix):
+    """只扫描 <channel> 块，返回 (id->display names, id->重写后的频道块)。"""
     idx = {}
-    text = data.decode('utf-8', 'replace')
-    for m in re.finditer(r'<channel\s+id="([^"]+)"[^>]*>(.*?)</channel>', text, re.S):
-        cid, body = m.group(1), m.group(2)
-        names = []
-        for d in re.findall(r'<display-name[^>]*>(.*?)</display-name>', body, re.S)[:4]:
-            name = re.sub(r'<[^>]+>', '', d).strip()
-            if name:
-                names.append(name)
-        idx[cid] = names
-    return idx
+    blocks = {}
+    for block_b in _iter_epg_blocks(raw, is_gz, b'<channel ', b'</channel>'):
+        block = block_b.decode('utf-8', 'replace')
+        cid, names = _epg_channel_block(block)
+        if cid:
+            idx[cid] = names
+            blocks[cid] = block.replace('id="%s"' % cid, 'id="%s%s"' % (prefix, cid), 1)
+    return idx, blocks
+
+
+def _epg_channel_block(block):
+    m = re.search(r'<channel\s+id="([^"]+)"', block)
+    if not m:
+        return None, []
+    names = []
+    for d in re.findall(r'<display-name[^>]*>(.*?)</display-name>', block, re.S)[:4]:
+        name = re.sub(r'<[^>]+>', '', d).strip()
+        if name:
+            names.append(name)
+    return m.group(1), names
+
+
+def _epg_entries(idx):
+    entries = collections.defaultdict(list)
+    for cid, names in idx.items():
+        for display in names:
+            for loose in (False, True):
+                key = _norm_key(display, loose)
+                if key:
+                    entries[key].append((0, '', cid, display, 'exact' if not loose else 'loose'))
+            alias_key = _norm_key(display, True, True)
+            if alias_key != _norm_key(display, True):
+                entries[alias_key].append((0, '', cid, display, 'alias'))
+    return entries
 
 
 def _epg_match(name, entries):
@@ -1065,7 +1144,7 @@ def _epg_match(name, entries):
         return None
     kind_prio = {'exact': 0, 'alias': 1, 'loose': 2, 'fuzzy': 3}
     pick = sorted(cand, key=lambda x: (x[0], kind_prio.get(x[4], 9)))[0]
-    return pick[1], pick[2], pick[3]
+    return pick[2], pick[3]
 
 
 def _epg_time_in_window(start, stop):
@@ -1079,103 +1158,104 @@ def _epg_time_in_window(start, stop):
         return True
 
 
+def _epg_match_source(pending, idx, entries, src, prefix, assigned, index):
+    """把尚未匹配的频道匹配到当前 EPG 源，返回 (used_ids, changed)。"""
+    global _epg_map
+    used = set()
+    changed = False
+    for ch, key in pending:
+        slug = ch['slug']
+        if slug in assigned:
+            continue
+        cached = _epg_map.get(key) if key else None
+        pick = None
+        if isinstance(cached, dict) and cached.get('src') == src and cached.get('cid') in idx:
+            pick = (cached['cid'], cached.get('name') or ch['name'])
+        elif src == 'ccsh' and ch.get('epg') and ch['epg'] in idx:
+            pick = (ch['epg'], ch['name'])
+        else:
+            matched = _epg_match(ch['name'], entries)
+            if matched:
+                pick = matched
+        if not pick:
+            continue
+        cid, display = pick
+        epg_id = prefix + cid
+        assigned[slug] = (src, cid)
+        used.add(cid)
+        ch['epg'] = epg_id
+        entry = index.get(slug)
+        if entry:
+            index[slug] = (entry[0], entry[1], entry[2], entry[3], epg_id, entry[5])
+        if key and _epg_map.get(key) != {'src': src, 'cid': cid, 'name': display}:
+            _epg_map[key] = {'src': src, 'cid': cid, 'name': display}
+            changed = True
+    return used, changed
+
+
+def _epg_keep_programme(block, used, prefix, out):
+    m = re.search(r'<programme\s+channel="([^"]+)"', block)
+    if not m or m.group(1) not in used:
+        return
+    sm = re.search(r'\bstart="([^"]+)"', block)
+    em = re.search(r'\bstop="([^"]+)"', block)
+    if sm and em and not _epg_time_in_window(sm.group(1), em.group(1)):
+        return
+    cid = m.group(1)
+    out.append(block.replace('channel="%s"' % cid, 'channel="%s%s"' % (prefix, cid), 1))
+
+
 def _epg_build():
-    """拉取七源 EPG → 自动匹配目录频道 → 裁剪合并成单个 XML。"""
+    """按优先级逐源流式处理 EPG：边读边匹配裁剪，单源内存与文件大小无关。"""
     global _catalog, _slug_index, _epg_by_slug, _epg_map
     if not _catalog:
         catalog()
-    entries = collections.defaultdict(list)
-    source_ids = {}
-    raw_text = {}
-    for src, url, prio in EPG_SOURCES:
-        data = _epg_source_data(src, url)
-        if not data:
-            continue
-        idx = _epg_index(data)
-        source_ids[src] = set(idx)
-        raw_text[src] = data.decode('utf-8', 'replace')
-        for cid, names in idx.items():
-            prefix = EPG_PREFIX.get(src, '')
-            for display in names:
-                for loose in (False, True):
-                    key = _norm_key(display, loose)
-                    if key:
-                        entries[key].append((prio, src, cid, display, 'exact' if not loose else 'loose'))
-                alias_key = _norm_key(display, True, True)
-                if alias_key != _norm_key(display, True):
-                    entries[alias_key].append((prio, src, cid, display, 'alias'))
-    if not entries:
-        raise HsjError('no EPG source available')
-
     if _epg_map is None:
         _epg_map = _load_json_map('hsj-epg-map.json')
-    by_slug = {}
-    used_ids = collections.defaultdict(set)
-    changed = False
     with _lock:
         groups = [{'name': g['name'], 'channels': list(g['channels'])} for g in _catalog]
         index = dict(_slug_index)
-    for group in groups:
-        for ch in group['channels']:
-            slug = ch['slug']
-            name = ch['name']
-            key = _norm_key(name, True)
-            cached = _epg_map.get(key) if key else None
-            pick = None
-            if isinstance(cached, dict) and cached.get('src') in source_ids:
-                if cached.get('cid') in source_ids[cached['src']]:
-                    pick = (cached['src'], cached['cid'], cached.get('name') or name)
-            if not pick:
-                original = ch.get('epg') or ''
-                if original and 'ccsh' in source_ids and original in source_ids['ccsh']:
-                    pick = ('ccsh', original, name)
-                else:
-                    matched = _epg_match(name, entries)
-                    if matched:
-                        pick = matched
-            if not pick:
-                by_slug[slug] = ''
-                continue
-            src, cid, display = pick
-            epg_id = EPG_PREFIX.get(src, '') + cid
-            by_slug[slug] = epg_id
-            used_ids[src].add(cid)
-            ch['epg'] = epg_id
-            entry = index.get(slug)
-            if entry:
-                index[slug] = (entry[0], entry[1], entry[2], entry[3], epg_id, entry[5])
-            if key and cached != {'src': src, 'cid': cid, 'name': display}:
-                _epg_map[key] = {'src': src, 'cid': cid, 'name': display}
-                changed = True
+    pending = [(ch, _norm_key(ch['name'], True)) for g in groups for ch in g['channels']]
+    assigned = {}
+    changed = False
+    out = ['<?xml version="1.0" encoding="UTF-8"?>', '<tv generator-info-name="ysp-hsj-merged">']
+
+    for src, url, _prio in EPG_SOURCES:
+        raw, is_gz = _epg_source_raw(src, url)
+        if raw is None:
+            continue
+        prefix = EPG_PREFIX.get(src, '')
+        # 第一遍只扫 <channel> 块（不解码节目行），保证晚于节目块出现的频道也能拿到
+        idx, chan_blocks = _epg_channel_index(raw, is_gz, prefix)
+        if not idx:
+            del raw, idx, chan_blocks
+            continue
+        entries = _epg_entries(idx)
+        used, flag = _epg_match_source(pending, idx, entries, src, prefix, assigned, index)
+        changed = changed or flag
+        if used:
+            for cid in used:
+                block = chan_blocks.get(cid)
+                if block:
+                    out.append(block)
+            # 第二遍只解码命中频道的节目块；其余块在字节层直接跳过
+            used_b = {cid.encode('utf-8') for cid in used}
+            for block_b in _iter_epg_blocks(raw, is_gz, b'<programme ', b'</programme>'):
+                m = _PROG_CH_BYTES_RE.match(block_b)
+                if not m or m.group(1) not in used_b:
+                    continue
+                _epg_keep_programme(block_b.decode('utf-8', 'replace'), used, prefix, out)
+        del raw, idx, chan_blocks, entries, used
+
+    if not assigned:
+        raise HsjError('no EPG source available')
     if changed:
         _save_json_map('hsj-epg-map.json', _epg_map)
+    by_slug = {slug: EPG_PREFIX.get(src, '') + cid for slug, (src, cid) in assigned.items()}
     with _lock:
         _catalog = groups
         _slug_index = index
         _epg_by_slug = by_slug
-
-    out = ['<?xml version="1.0" encoding="UTF-8"?>', '<tv generator-info-name="ysp-hsj-merged">']
-    for src, _url, _prio in EPG_SOURCES:
-        text = raw_text.get(src)
-        ids = used_ids.get(src)
-        if not text or not ids:
-            continue
-        prefix = EPG_PREFIX.get(src, '')
-        chan_re = re.compile(r'<channel\s+id="([^"]+)"[^>]*>.*?</channel>', re.S)
-        prog_re = re.compile(r'<programme\s+channel="([^"]+)"[^>]*>.*?</programme>', re.S)
-        for m in chan_re.finditer(text):
-            if m.group(1) in ids:
-                out.append(m.group(0).replace('id="%s"' % m.group(1), 'id="%s%s"' % (prefix, m.group(1)), 1))
-        for m in prog_re.finditer(text):
-            cid = m.group(1)
-            if cid not in ids:
-                continue
-            block = m.group(0)
-            sm = re.search(r'\bstart="([^"]+)"', block)
-            em = re.search(r'\bstop="([^"]+)"', block)
-            if sm and em and not _epg_time_in_window(sm.group(1), em.group(1)):
-                continue
-            out.append(block.replace('channel="%s"' % cid, 'channel="%s%s"' % (prefix, cid), 1))
     out.append('</tv>')
     return '\n'.join(out).encode('utf-8')
 
