@@ -81,7 +81,13 @@ PLAYLIST_MAX_BYTES = 2 * 1024 * 1024
 SEGMENT_MAX_BYTES = 40 * 1024 * 1024
 TOKEN_TTL = 900.0
 TOKEN_MAX = 20000
-PLAYLIST_CACHE_TTL = 0.8
+# 播放列表缓存延长到 3s：播放器约每 3s(EXTINF)刷一次列表，缓存可吸收重复回源，
+# 降低源站频控(江西4K上游对短时高频请求会临时 403)触发概率。
+PLAYLIST_CACHE_TTL = 3.0
+# 回源失败时旧列表的最长续用时间。必须小于源站窗口(江西仅 9s)，
+# 否则旧列表里的分片已被源站淘汰，玩家请求会 404。
+PLAYLIST_STALE_MAX = 6.0
+FETCH_BACKOFF_SEC = 3.0   # 源站失败/403 后退避，期间不再打源站
 
 # 主线路失败时自动切换的同频道 4K 线路（均为真 4K）
 FZ_ALT = {
@@ -151,6 +157,9 @@ _token_lock = threading.Lock()
 _tokens = {}              # token -> (url, headers, expires_at, kind)
 
 _pl_cache = {}            # (slug_or_token, proto, host) -> (text, at)
+_pl_refresh_lock = threading.Lock()   # 保护 _pl_key_locks 字典
+_pl_key_locks = {}        # key -> Lock，请求去重：同一 key 同时只允许一个线程回源
+_pl_backoff = {}          # key -> 退避截止时间戳（回源失败后短暂不再打源站）
 
 _restream_lock = threading.RLock()
 _restream = {}            # slug -> {'proc','url','started','dir'}
@@ -420,6 +429,54 @@ def _fetch_playlist(url, headers):
     return text, final_url
 
 
+def _key_lock(key):
+    with _pl_refresh_lock:
+        lk = _pl_key_locks.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _pl_key_locks[key] = lk
+        return lk
+
+
+def _get_playlist_cached(key, fetcher):
+    """带 [请求去重 + 退避 + stale 兜底] 的播放列表读取。
+
+    fetcher() -> str：回源拉列表并重写，成功返回文本、失败抛异常。
+    优先返回 TTL 内缓存；回源失败且在退避期/STALE 窗口内时返回旧缓存，
+    避免源站偶发 403 直接导致网关 502 断流。
+    """
+    now = time.time()
+    with _lock:
+        cached = _pl_cache.get(key)
+    if cached and now - cached[1] < PLAYLIST_CACHE_TTL:
+        return cached[0]
+    # 请求去重：同一 key 只允许一个线程真正回源，其余等锁后复用结果
+    lk = _key_lock(key)
+    with lk:
+        now = time.time()
+        with _lock:
+            cached = _pl_cache.get(key)
+            until = _pl_backoff.get(key, 0.0)
+        if cached and now - cached[1] < PLAYLIST_CACHE_TTL:
+            return cached[0]
+        if until > now and cached and now - cached[1] < PLAYLIST_STALE_MAX:
+            return cached[0]  # 退避期内不回源，直接给旧列表
+        try:
+            text = fetcher()
+            with _lock:
+                if len(_pl_cache) > 256:
+                    _pl_cache.clear()
+                _pl_cache[key] = (text, time.time())
+                _pl_backoff.pop(key, None)
+            return text
+        except Exception:
+            with _lock:
+                _pl_backoff[key] = time.time() + FETCH_BACKOFF_SEC
+            if cached and now - cached[1] < PLAYLIST_STALE_MAX:
+                return cached[0]  # stale-while-error：源站临时失败不立刻断流
+            raise
+
+
 # ---------- RTMP 转封装（仅辽宁卫视 4K 使用） ----------
 def _restream_dir(slug):
     return os.path.join(tempfile.gettempdir(), 'ysp-zgst4k', slug)
@@ -591,37 +648,33 @@ def relay_playlist(slug, proto, host):
     if not ch:
         raise ZgstError('未知超高清频道')
     key = (slug, proto, host)
-    now = time.time()
-    with _lock:
-        cached = _pl_cache.get(key)
-    if cached and now - cached[1] < PLAYLIST_CACHE_TTL:
-        return cached[0]
-    errors = []
-    candidates = _candidates(slug)
-    if not candidates:
-        raise ZgstError('暂无可用上游地址')
-    for url, headers, is_rtmp, source in candidates:
-        try:
-            if is_rtmp:
-                text = _restream_playlist(slug, url, proto, host)
-            else:
-                upstream, final_url = _fetch_playlist(url, headers)
-                text = _rewrite_playlist(upstream, final_url, headers, proto, host)
-            with _lock:
-                if len(_pl_cache) > 256:
-                    _pl_cache.clear()
-                _pl_cache[key] = (text, time.time())
-                _last_ok[slug] = (time.time(), source)
-                _last_source[slug] = source
-                _last_error.pop(slug, None)
-            return text
-        except Exception as exc:
-            errors.append('%s: %s' % (type(exc).__name__, str(exc)[:100]))
-            continue
-    message = '; '.join(errors)[:240]
-    with _lock:
-        _last_error[slug] = message
-    raise ZgstError(message or '上游不可用')
+
+    def fetcher():
+        errors = []
+        candidates = _candidates(slug)
+        if not candidates:
+            raise ZgstError('暂无可用上游地址')
+        for url, headers, is_rtmp, source in candidates:
+            try:
+                if is_rtmp:
+                    text = _restream_playlist(slug, url, proto, host)
+                else:
+                    upstream, final_url = _fetch_playlist(url, headers)
+                    text = _rewrite_playlist(upstream, final_url, headers, proto, host)
+                with _lock:
+                    _last_ok[slug] = (time.time(), source)
+                    _last_source[slug] = source
+                    _last_error.pop(slug, None)
+                return text
+            except Exception as exc:
+                errors.append('%s: %s' % (type(exc).__name__, str(exc)[:100]))
+                continue
+        message = '; '.join(errors)[:240]
+        with _lock:
+            _last_error[slug] = message
+        raise ZgstError(message or '上游不可用')
+
+    return _get_playlist_cached(key, fetcher)
 
 
 def relay_playlist_alt(alt_slug, proto, host):
@@ -631,27 +684,23 @@ def relay_playlist_alt(alt_slug, proto, host):
         raise ZgstError('未知备用线路')
     _channel, url = entry
     key = (alt_slug, proto, host)
-    now = time.time()
-    with _lock:
-        cached = _pl_cache.get(key)
-    if cached and now - cached[1] < PLAYLIST_CACHE_TTL:
-        return cached[0]
-    headers = _headers_for(url, False)
-    try:
-        upstream, final_url = _fetch_playlist(url, headers)
-        text = _rewrite_playlist(upstream, final_url, headers, proto, host)
-    except Exception as exc:
-        message = '%s: %s' % (type(exc).__name__, str(exc)[:100])
+
+    def fetcher():
+        headers = _headers_for(url, False)
+        try:
+            upstream, final_url = _fetch_playlist(url, headers)
+            text = _rewrite_playlist(upstream, final_url, headers, proto, host)
+        except Exception as exc:
+            message = '%s: %s' % (type(exc).__name__, str(exc)[:100])
+            with _lock:
+                _last_error[alt_slug] = message
+            raise ZgstError(message)
         with _lock:
-            _last_error[alt_slug] = message
-        raise ZgstError(message)
-    with _lock:
-        if len(_pl_cache) > 256:
-            _pl_cache.clear()
-        _pl_cache[key] = (text, time.time())
-        _last_ok[alt_slug] = (time.time(), 'zgst4k-alt')
-        _last_error.pop(alt_slug, None)
-    return text
+            _last_ok[alt_slug] = (time.time(), 'zgst4k-alt')
+            _last_error.pop(alt_slug, None)
+        return text
+
+    return _get_playlist_cached(key, fetcher)
 
 
 def relay_playlist_token(token, proto, host):
@@ -660,18 +709,12 @@ def relay_playlist_token(token, proto, host):
         raise ZgstError('中转地址已过期')
     url, headers, _expires, _kind = entry
     key = (token, proto, host)
-    now = time.time()
-    with _lock:
-        cached = _pl_cache.get(key)
-    if cached and now - cached[1] < PLAYLIST_CACHE_TTL:
-        return cached[0]
-    upstream, final_url = _fetch_playlist(url, headers)
-    text = _rewrite_playlist(upstream, final_url, headers, proto, host)
-    with _lock:
-        if len(_pl_cache) > 256:
-            _pl_cache.clear()
-        _pl_cache[key] = (text, now)
-    return text
+
+    def fetcher():
+        upstream, final_url = _fetch_playlist(url, headers)
+        return _rewrite_playlist(upstream, final_url, headers, proto, host)
+
+    return _get_playlist_cached(key, fetcher)
 
 
 def relay_segment(token, range_header=None):
