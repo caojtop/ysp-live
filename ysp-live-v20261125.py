@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221j'
+__version__ = '20261221k'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -1959,6 +1959,25 @@ def query_param (url :str ,name :str ):
         if key ==name :
             return value 
     return None 
+# JCE 卫视时移流分片改走网关 /proxy.ts 中转：网关可实时补签/失败重试/RAM 缓存，
+# 规避播放器直连央视频 CDN 时旧签名分片 403 造成的卡顿。可用 YSP_JCE_PROXY_TS=0 关闭回退。
+JCE_PROXY_TS =os .environ .get ('YSP_JCE_PROXY_TS','1').lower ()not in ('0','false','no')
+def jce_proxy_playlist (text :str ,origin :str )->str :
+    """把 JCE 时移流分片 URL 包成网关 /proxy.ts?= 中转地址（复用央视同一机制）。"""
+    base =(origin or '').rstrip ('/')
+    if not base or not text :
+        return text 
+    out =[]
+    for line in _rs_lines (text ):
+        stripped =line .strip ()
+        if not stripped or stripped .startswith ('#'):
+            out .append (line )
+        elif is_ts_url (stripped ):
+            encoded =base64 .urlsafe_b64encode (stripped .encode ('utf-8')).rstrip (b'=')
+            out .append (f"{base }/proxy.ts?={encoded .decode ('ascii')}")
+        else :
+            out .append (line )
+    return ''.join ((ln +'\n'for ln in out ))
 def proxy_ts_token (url :str ):
     if '?'not in url :
         return None 
@@ -3744,15 +3763,17 @@ class Handler (BaseHTTPRequestHandler ):
         self .do_GET (head_only =True )
     def send_live_playlist(self, ch, source, playlist, head_only, cached=False):
         headers = {'X-SWR': 'HIT'} if cached else {}
+        scheme = self.headers.get('X-Forwarded-Proto', 'http').split(',')[0].strip().lower()
+        origin = f"{scheme}://{self.headers.get('Host', f'localhost:{server_port}')}"
         if ch.slug in active_backend_channels:
-            scheme = self.headers.get('X-Forwarded-Proto', 'http').split(',')[0].strip().lower()
-            origin = f"{scheme}://{self.headers.get('Host', f'localhost:{server_port}')}"
             with ch.lock:
                 previous = ch.timeline.source
                 source, playlist = ch.timeline.publish(source, playlist, self.live_request_started, origin)
                 upgraded = previous in ('jce', 'bk', 'engine') and ch.timeline.source == 'device'
             if upgraded:
                 log(f'[{ch.slug}] 直播播放列表已自动切换到高码率')
+        if JCE_PROXY_TS and source == 'jce' and playlist and '#EXTM3U' in playlist:
+            playlist = jce_proxy_playlist(playlist, origin)
         headers['X-YSP-Source'] = source
         self._send(200, playlist, 'application/vnd.apple.mpegurl', head_only=head_only, extra_headers=headers)
 
