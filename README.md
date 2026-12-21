@@ -119,6 +119,7 @@ YSP_HSJ_TOKEN=你的token
 | `YSP_HSJ_GROUPS` | 空 | 分组白名单，逗号分隔，例如 `港澳頻道,台灣頻道` |
 | `YSP_HSJ_BLOCK` | 空 | 追加屏蔽的频道关键词，逗号分隔 |
 | `YSP_HSJ_DEAD_TTL` | 1800 | 无信号频道隐藏秒数 |
+| `YSP_HSJ_POOL` | `1` | 海外线路解析的 keep-alive 连接池：`1` 开启（同一域名复用连接、启播更快）；`0` 关闭并回退到旧行为 |
 | `YSP_HSJ_RELAY` | `overseas` | 海外分组是否经网关中转：`overseas` 海外中转、国内直连；`all` 全部中转；`0` 全部直连 |
 | `YSP_HSJ_PROXY` | 空 | 海外分组中转时使用的 HTTP 代理，例如 `http://192.168.1.2:7890`；国内线路始终直连 |
 

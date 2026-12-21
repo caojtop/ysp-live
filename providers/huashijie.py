@@ -44,6 +44,7 @@ import datetime
 import difflib
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -595,6 +596,164 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _direct_no_redirect = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
+# ---- keep-alive 连接池：resolve 阶段同一 host 的多次请求复用 TLS 连接 ----
+# 背景：cdn6.cc.cd 这类源 master→变体→分片 同属一个 host，且 resolve 会对
+# 候选线路连续发多次请求（_resolve_once + _probe_playable）。urllib 每次
+# open() 都新建 TLS 握手（实测约 1s/次），批量解析时累积成主要延迟。
+# 用标准库 http.client 维护按 (scheme,host,port) 分组的空闲连接，读完响应后
+# 归还复用；设 YSP_HSJ_POOL=0 可关闭，回退到原 build_opener 行为。
+class _ConnPool:
+    MAX_PER_HOST = 6
+    IDLE_TTL = 60.0
+    MAX_BODY = 2 * 1024 * 1024  # 超过此大小的响应读完丢弃，不放回池中
+
+    def __init__(self):
+        self._idle = {}  # key -> [(conn, ts), ...]
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def key(url):
+        p = urllib.parse.urlsplit(url)
+        scheme = (p.scheme or 'http').lower()
+        host = (p.hostname or '').lower()
+        port = p.port or (443 if scheme == 'https' else 80)
+        return scheme, host, port
+
+    def acquire(self, key, timeout):
+        with self._lock:
+            bucket = self._idle.get(key, [])
+            while bucket:
+                conn, ts = bucket.pop()
+                if time.time() - ts < self.IDLE_TTL:
+                    return conn
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        scheme, host, port = key
+        if scheme == 'https':
+            return http.client.HTTPSConnection(host, port, timeout=timeout)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def release(self, key, conn, healthy=True):
+        if healthy:
+            with self._lock:
+                bucket = self._idle.setdefault(key, [])
+                if len(bucket) < self.MAX_PER_HOST:
+                    bucket.append((conn, time.time()))
+                    return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def close_all(self):
+        with self._lock:
+            for bucket in self._idle.values():
+                for conn, _ in bucket:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            self._idle.clear()
+
+
+_conn_pool = _ConnPool()
+
+
+class _PooledResponse:
+    """包装 http.client 响应，提供 urllib 风格的 headers/read/close 接口。"""
+
+    def __init__(self, pool, key, conn, resp, timeout):
+        self._pool = pool
+        self._key = key
+        self._conn = conn
+        self._resp = resp
+        self._timeout = timeout
+        self.headers = resp.headers
+        self.status = resp.status
+        self._closed = False
+
+    def read(self, n=-1):
+        return self._resp.read(n)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        # 仅当响应体大小明确且有限时才读尽并归还；流式直播(无 Content-Length)
+        # 若在此 read() 会永久阻塞，必须直接关闭连接。
+        healthy = False
+        try:
+            clen = self.headers.get('Content-Length')
+            if clen and clen.isdigit() and int(clen) <= self._pool.MAX_BODY:
+                self._resp.read()
+                healthy = True
+        except Exception:
+            healthy = False
+        self._pool.release(self._key, self._conn, healthy)
+
+
+def _drain_and_release(key, conn, resp):
+    """302/错误页：体很小，读尽后归还；异常体直接关闭。"""
+    healthy = False
+    try:
+        clen = resp.headers.get('Content-Length')
+        if not clen or (clen.isdigit() and int(clen) <= _conn_pool.MAX_BODY):
+            resp.read()
+            healthy = True
+    except Exception:
+        healthy = False
+    _conn_pool.release(key, conn, healthy)
+
+
+def _pool_enabled():
+    return os.environ.get('YSP_HSJ_POOL', '1') != '0'
+
+
+def _pooled_open(url, timeout):
+    """直连 GET（忽略系统代理）：带 keep-alive 复用，返回 urllib 风格响应。
+
+    - 复用连接池中的空闲连接；对端已关闭时自动用新连接重试一次。
+    - 3xx 以 HTTPError 抛出，调用方从 exc.headers 取 Location（与原 _NoRedirect 一致）。
+    - 200 返回 _PooledResponse，支持 headers.get()/read(n)/close()。
+    """
+    key = _conn_pool.key(url)
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path or '/'
+    if parts.query:
+        path += '?' + parts.query
+    headers = {'User-Agent': UA}
+    last_exc = None
+    for attempt in (0, 1):
+        conn = _conn_pool.acquire(key, timeout)  # 首次取空闲连接，重试时池中已空→新建
+        try:
+            conn.request('GET', path, headers=headers)
+            resp = conn.getresponse()
+            status = resp.status
+            if status in (301, 302, 303, 307, 308):
+                hdrs = resp.headers
+                _drain_and_release(key, conn, resp)
+                raise urllib.error.HTTPError(url, status, 'redirect', hdrs, None)
+            if not (200 <= status < 300):
+                hdrs = resp.headers
+                reason = resp.reason or 'error'
+                _drain_and_release(key, conn, resp)
+                raise urllib.error.HTTPError(url, status, reason, hdrs, None)
+            return _PooledResponse(_conn_pool, key, conn, resp, timeout)
+        except urllib.error.HTTPError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if attempt == 0:
+                continue
+    raise last_exc if last_exc else HsjError('pooled open failed')
+
+
 def _opener_for(use_proxy):
     proxy = _proxy_url() if use_proxy else ''
     key = proxy or '__direct__'
@@ -1119,16 +1278,22 @@ def _looks_like_stream(head, content_type, url):
 def _resolve_once(channel_url, timeout=TIMEOUT):
     """请求一次播放地址，返回 (地址, 是否直连)；占位视频或失败返回 ('', False)。"""
     try:
-        resp = _direct_no_redirect.open(
-            urllib.request.Request(channel_url, headers={'User-Agent': UA}), timeout=timeout
-        )
+        if _pool_enabled():
+            resp = _pooled_open(channel_url, timeout)
+        else:
+            resp = _direct_no_redirect.open(
+                urllib.request.Request(channel_url, headers={'User-Agent': UA}), timeout=timeout
+            )
         location = resp.headers.get('Location') or ''
         if not location:
-            head = resp.read(1024)
-            ctype = resp.headers.get('Content-Type') or ''
-            direct = channel_url if _looks_like_stream(head, ctype, channel_url) else ''
-            resp.close()
+            try:
+                head = resp.read(1024)
+                ctype = resp.headers.get('Content-Type') or ''
+                direct = channel_url if _looks_like_stream(head, ctype, channel_url) else ''
+            finally:
+                resp.close()
             return direct, bool(direct)
+        resp.close()
     except urllib.error.HTTPError as exc:
         location = exc.headers.get('Location') or ''
     except Exception:
@@ -1144,12 +1309,17 @@ def _probe_playable(url, timeout=PROBE_TIMEOUT, depth=0):
     target = url
     for _ in range(3):
         try:
-            resp = _direct_no_redirect.open(
-                urllib.request.Request(target, headers={'User-Agent': UA}), timeout=timeout
-            )
-            head = resp.read(4096)
-            ctype = resp.headers.get('Content-Type') or ''
-            resp.close()
+            if _pool_enabled():
+                resp = _pooled_open(target, timeout)
+            else:
+                resp = _direct_no_redirect.open(
+                    urllib.request.Request(target, headers={'User-Agent': UA}), timeout=timeout
+                )
+            try:
+                head = resp.read(4096)
+                ctype = resp.headers.get('Content-Type') or ''
+            finally:
+                resp.close()
             if not _looks_like_stream(head, ctype, target):
                 return False
             text = head.decode('utf-8', 'ignore')
