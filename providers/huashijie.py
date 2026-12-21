@@ -865,6 +865,17 @@ def _entries_from_text(text):
     return out
 
 
+_RADIO_RE = re.compile(r'电台|電台|radio|D100|(?:^|[^A-Za-z])AM\d{3,4}|FM\s*\d', re.I)
+
+
+def _is_radio_channel(name):
+    """电台类纯音频频道：APTv 等电视播放器只会黑屏，统一不收录。"""
+    text = name or ''
+    if any(k in text for k in ('电视', '電視', 'TV', 'tv')):
+        return False
+    return _RADIO_RE.search(text) is not None
+
+
 _DEDUPE_ALIAS = {
     '港台电视31': 'rthk31', '港台电视32': 'rthk32',
     '港台31': 'rthk31', '港台32': 'rthk32',
@@ -908,6 +919,9 @@ def _build_region_groups(entries):
             continue
         name = _clean_channel_name(raw_name)
         if not name:
+            continue
+        if _is_radio_channel(name):
+            skipped['channels'] += 1
             continue
         region = _region_of(name, raw_group)
         if region == '大陆':
