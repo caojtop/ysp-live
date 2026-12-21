@@ -66,10 +66,34 @@ DEFAULT_SOURCES = (
     ('huashi', 'https://445569.pages.dev/https://raw.githubusercontent.com/swhtv/111/refs/heads/main/'
                '%E5%8D%8E%E8%A7%86box%E5%8D%8E%E8%A7%86%E5%A4%A7%E5%85%A8swtv'),
 )
-# 凤凰官方直播（ifeng 自有 CDN，大陆直连稳定）：凤凰中文/资讯台的首选线路，优先于第三方源。
-IFENG_SOURCES = (
-    ('凤凰中文台', 'http://playtv-live.ifeng.com/live/06OLEGEGM4G_audio.m3u8'),
-    ('凤凰资讯台', 'http://playtv-live.ifeng.com/live/06OLEEWQKN4_audio.m3u8'),
+# 各源线路优先级（越大越优先）：按实测可播率排序，决定同名频道主线路
+SOURCE_PRIORITY = {
+    'hrtv': 5,
+    'gangtai': 4,
+    'suxuang': 3,
+    'huashi': 2,
+}
+# 凤凰中文/资讯台：首选 163189 视频线路（H.264+AAC，实测有画面）；ifeng 官方线路为纯音频，已弃用。
+# 每项 (频道名, 地区, 候选地址列表)，候选按顺序回退。
+# 重点频道固定优先线路（163189 实测有视频）：排在同名频道候选列表最前
+PREFERRED_STREAMS = {
+    ('香港', '翡翠'): ('https://cdn6.cc.cd/163189/fct',),
+    ('香港', '明珠'): ('https://cdn6.cc.cd/163189/mzt',),
+    ('香港', '新闻'): ('https://cdn6.cc.cd/163189/wxxw',),
+    ('香港', '凤凰香港'): ('https://cdn6.cc.cd/163189/fhhk',),
+    ('香港', '翡翠台北美版'): ('https://cdn6.cc.cd/163189/j1',),
+    ('澳门', '澳视澳门'): ('https://cdn6.cc.cd/163189/asam',),
+    ('澳门', '澳视卫星'): ('https://cdn6.cc.cd/163189/as',),
+}
+PHOENIX_SOURCES = (
+    ('凤凰中文台', '香港', (
+        'https://cdn6.cc.cd/163189/fhzw',
+        'http://r.jdshipin.com/cCCzW',
+    )),
+    ('凤凰资讯台', '香港', (
+        'https://cdn6.cc.cd/163189/fhzx',
+        'http://r.jdshipin.com/0Rp07',
+    )),
 )
 # 源分组白名单：个别源以国内频道为主（suxuang/myIPTV 1274 条里大半是国内台），只取海外相关分组。
 SOURCE_KEEP_GROUPS = {
@@ -80,6 +104,10 @@ UA = (
     'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36'
 )
 TIMEOUT = 12.0
+RESOLVE_TIMEOUT = 5.0        # 单条候选线路解析超时
+PROBE_TIMEOUT = 4.0          # 解析后验证目标可播的超时
+RESOLVE_BUDGET = 12.0        # 单次解析多候选线路的总时间预算
+MAX_RESOLVE_CANDIDATES = 5   # 单频道最多尝试的候选线路数
 CATALOG_TTL = 600.0          # 清单缓存 10 分钟
 CATALOG_FAIL_COOLDOWN = 60.0
 PLAY_TTL = 300.0             # 解析结果缓存 5 分钟（可用 YSP_HSJ_PLAY_TTL 覆盖）
@@ -661,12 +689,13 @@ def _stable_slug(group, name):
     return base
 
 
-def _make_channel(group, name, url, source_logo=''):
+def _make_channel(group, name, url, source_logo='', urls=None):
     logo, epg, src_logo = _meta_for(name, source_logo)
     return {
         'slug': _stable_slug(group, name),
         'name': name,
         'url': url,
+        'urls': urls or [url],
         'logo': logo,
         'epg': epg,
         'source_logo': src_logo,
@@ -767,6 +796,33 @@ def _parse_catalog(text):
     return _parse_list(text)
 
 
+# jdshipin php 入口已不可用（连接被重置），这些 id 在 163189 上仍有对应线路
+JDSHIPIN_163189_IDS = frozenset(('as', 'asam', 'fct', 'fhhk', 'fhzw', 'fhzx', 'j1', 'mzt', 'wxxw', 'yzwx'))
+
+
+def _normalize_stream_url(url):
+    """163189 线路统一到实测可用节点：/163189/ 走 cdn6.cc.cd，/live/ 走 cdn5.163189.xyz。"""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    host = (parts.hostname or '').lower()
+    if host == 'php.jdshipin.com':
+        query = urllib.parse.parse_qs(parts.query)
+        ident = (query.get('id') or [''])[0]
+        if ident in JDSHIPIN_163189_IDS:
+            return 'https://cdn6.cc.cd/163189/' + ident
+        return url
+    if not (host.endswith('.163189.xyz') or host.endswith('.cc.cd') or host == 'fast.hidns.vip'):
+        return url
+    tail = parts.path + (('?' + parts.query) if parts.query else '')
+    if parts.path.startswith('/163189/'):
+        return 'https://cdn6.cc.cd' + tail
+    if parts.path.startswith('/live/'):
+        return 'https://cdn5.163189.xyz' + tail
+    return url
+
+
 def _entries_from_text(text):
     """把单个源解析为 [(name, url, source_logo, raw_group)]，兼容 M3U 与 #genre# 两种格式。"""
     out = []
@@ -790,7 +846,7 @@ def _entries_from_text(text):
                     url = nxt
                 break
             if raw_name and url:
-                out.append((raw_name, url, source_logo, raw_group))
+                out.append((raw_name, _normalize_stream_url(url), source_logo, raw_group))
     else:
         current = ''
         for line in text.splitlines():
@@ -805,8 +861,16 @@ def _entries_from_text(text):
             name, url = s.split(',', 1)
             name, url = name.strip(), url.strip()
             if name and url.startswith(('http://', 'https://')):
-                out.append((name, url, '', current))
+                out.append((name, _normalize_stream_url(url), '', current))
     return out
+
+
+_DEDUPE_ALIAS = {
+    '港台电视31': 'rthk31', '港台电视32': 'rthk32',
+    '港台31': 'rthk31', '港台32': 'rthk32',
+    'rhk31': 'rthk31', 'rhk32': 'rthk32',
+    '凤凰资询': '凤凰资讯', '凤凰卫视': '凤凰中文', '凤凰': '凤凰中文',
+}
 
 
 def _dedupe_key(name):
@@ -820,13 +884,18 @@ def _dedupe_key(name):
                 break
         else:
             break
-    return _norm_key(s, True) or s
+    key = _norm_key(s, True) or s
+    low = (name or '').lower()
+    if '4k' in low or '8k' in low:
+        key += '|uhd'
+    return _DEDUPE_ALIAS.get(key, key)
 
 
 def _build_region_groups(entries):
     """把多源合并后的频道按地区分组；组内按归一化名称去重，按 REGION_ORDER 排序。
 
     条目可为 4 元组 (名称, 地址, 源台标, 源分组)，或 5 元组（末位为线路优先级，越大越优先）。
+    同名频道的所有线路按优先级保留为候选列表，解析时逐条回退，避免主线路失效即无法播放。
     国内（大陆）频道不进海外目录，直接丢弃。
     """
     buckets = collections.defaultdict(dict)
@@ -845,16 +914,24 @@ def _build_region_groups(entries):
             skipped['channels'] += 1
             continue
         key = _dedupe_key(name)
-        # 同名去重：优先级高的线路优先，同级优先保留带台标的条目
-        prev = buckets[region].get(key)
-        if prev is not None:
-            if prev[3] > priority:
-                if source_logo and not prev[2]:
-                    buckets[region][key] = (prev[0], prev[1], source_logo, prev[3])
-                continue
-            if prev[3] == priority and prev[2] and not source_logo:
-                continue
-        buckets[region][key] = (name, url, source_logo, priority)
+        slot = buckets[region].get(key)
+        if slot is None:
+            pref = PREFERRED_STREAMS.get((region, key), ())
+            buckets[region][key] = {
+                'name': name,
+                'logo': source_logo,
+                'logo_prio': priority if source_logo else -1,
+                'prio': priority,
+                'urls': [(8, u) for u in pref] + [(priority, url)],
+            }
+            continue
+        slot['urls'].append((priority, url))
+        if source_logo and (not slot['logo'] or priority > slot['logo_prio']):
+            slot['logo'] = source_logo
+            slot['logo_prio'] = priority
+        if priority > slot['prio']:
+            slot['name'] = name
+            slot['prio'] = priority
     groups = []
     for region in REGION_ORDER:
         if region == '大陆':
@@ -862,10 +939,13 @@ def _build_region_groups(entries):
         items = buckets.get(region)
         if not items:
             continue
-        channels = [
-            _make_channel(region, name, url, source_logo)
-            for name, url, source_logo, _prio in items.values()
-        ]
+        channels = []
+        for slot in items.values():
+            urls = []
+            for _prio, url in sorted(slot['urls'], key=lambda pair: -pair[0]):
+                if url not in urls:
+                    urls.append(url)
+            channels.append(_make_channel(region, slot['name'], urls[0], slot['logo'], urls))
         groups.append({'name': region, 'channels': channels})
     if not groups:
         raise HsjError('no channels parsed')
@@ -885,7 +965,11 @@ def _refresh_now(urls, now):
             keep = SOURCE_KEEP_GROUPS.get(source_id)
             if keep:
                 items = [item for item in items if item[3] in keep]
-            entries.extend(items)
+            prio = SOURCE_PRIORITY.get(source_id, 1)
+            entries.extend(
+                (n, u, l, g, 6 if u.startswith(('https://cdn6.cc.cd/163189/', 'https://cdn5.163189.xyz/live/')) else prio)
+                for n, u, l, g in items
+            )
         except Exception as exc:
             errors.append('%s:%s' % (source_id, type(exc).__name__))
     if not entries:
@@ -894,8 +978,13 @@ def _refresh_now(urls, now):
             _last_error = 'all sources failed: ' + ', '.join(errors[:6])
             _refreshing = False
         return _catalog
-    # 凤凰官方直播放最前并标记最高优先级：同名频道优先走官方线路
-    entries = [(name, url, '', '香港', 1) for name, url in IFENG_SOURCES] + entries
+    # 凤凰中文/资讯台优先线路（最高优先级），同名频道优先走这里
+    phoenix = [
+        (name, url, '', region, 9)
+        for name, region, candidates in PHOENIX_SOURCES
+        for url in candidates
+    ]
+    entries = phoenix + entries
     try:
         groups = _build_region_groups(entries)
     except HsjError as exc:
@@ -910,6 +999,7 @@ def _refresh_now(urls, now):
             index[ch['slug']] = (
                 ch['name'], group['name'], ch['url'], ch.get('logo', ''),
                 ch.get('epg', ''), ch.get('source_logo', ''),
+                ch.get('urls') or [ch['url']],
             )
     with _lock:
         _catalog = groups
@@ -963,11 +1053,11 @@ def _looks_like_stream(head, content_type, url):
     return bool(h) and path.endswith(('.m3u8', '.ts', '.flv', '.mp4'))
 
 
-def _resolve_once(channel_url):
+def _resolve_once(channel_url, timeout=TIMEOUT):
     """请求一次播放地址，返回 (地址, 是否直连)；占位视频或失败返回 ('', False)。"""
     try:
         resp = _direct_no_redirect.open(
-            urllib.request.Request(channel_url, headers={'User-Agent': UA}), timeout=TIMEOUT
+            urllib.request.Request(channel_url, headers={'User-Agent': UA}), timeout=timeout
         )
         location = resp.headers.get('Location') or ''
         if not location:
@@ -986,6 +1076,39 @@ def _resolve_once(channel_url):
     return location, False
 
 
+def _probe_playable(url, timeout=PROBE_TIMEOUT, depth=0):
+    """验证解析出的地址确实返回可播放内容，避免把 302/主列表变体到死链的地址交给播放器。"""
+    target = url
+    for _ in range(3):
+        try:
+            resp = _direct_no_redirect.open(
+                urllib.request.Request(target, headers={'User-Agent': UA}), timeout=timeout
+            )
+            head = resp.read(4096)
+            ctype = resp.headers.get('Content-Type') or ''
+            resp.close()
+            if not _looks_like_stream(head, ctype, target):
+                return False
+            text = head.decode('utf-8', 'ignore')
+            if depth < 1 and '#EXTM3U' in text and '#EXT-X-STREAM-INF' in text:
+                for line in text.splitlines():
+                    s = line.strip()
+                    if s and not s.startswith('#'):
+                        variant = urllib.parse.urljoin(target, s)
+                        return _probe_playable(variant, timeout, depth + 1)
+                return False
+            return True
+        except urllib.error.HTTPError as exc:
+            location = exc.headers.get('Location') or ''
+            if exc.code in (301, 302, 303, 307, 308) and location:
+                target = urllib.parse.urljoin(target, location)
+                continue
+            return False
+        except Exception:
+            return False
+    return False
+
+
 def is_dead(slug):
     with _lock:
         expiry = _dead.get(slug)
@@ -998,7 +1121,10 @@ def is_dead(slug):
 
 
 def resolve(slug):
-    """把 hsj_ 频道解析成可直接播放的地址（兼容 302 / 明文 m3u8 / 直连 TS-FLV）。"""
+    """把 hsj_ 频道解析成可直接播放的地址（兼容 302 / 明文 m3u8 / 直连 TS-FLV）。
+
+    同名频道可能保留多条候选线路：按优先级逐条尝试并验证目标可播，总耗时受限。
+    """
     global _last_error
     if not _slug_index:
         catalog()
@@ -1010,17 +1136,21 @@ def resolve(slug):
     now = time.time()
     if cached and now - cached[1] < _play_ttl():
         return cached[0]
-    channel_url = entry[2]
-    for attempt in range(RESOLVE_ATTEMPTS):
-        location, _direct = _resolve_once(channel_url)
-        if location:
-            with _lock:
-                _play_cache[slug] = (location, now)
-                _dead.pop(slug, None)
-                _last_error = ''
-            return location
-        if attempt + 1 < RESOLVE_ATTEMPTS:
-            time.sleep(RESOLVE_BACKOFF)
+    candidates = list(entry[6]) if len(entry) > 6 and entry[6] else [entry[2]]
+    deadline = now + RESOLVE_BUDGET
+    for channel_url in candidates[:MAX_RESOLVE_CANDIDATES]:
+        if time.time() > deadline:
+            break
+        location, _direct = _resolve_once(channel_url, RESOLVE_TIMEOUT)
+        if not location:
+            continue
+        if not _probe_playable(location):
+            continue
+        with _lock:
+            _play_cache[slug] = (location, now)
+            _dead.pop(slug, None)
+            _last_error = ''
+        return location
     ttl = DEAD_TTL
     try:
         ttl = max(60.0, float(os.environ.get('YSP_HSJ_DEAD_TTL', '') or DEAD_TTL))
@@ -1501,7 +1631,10 @@ def _epg_match_source(pending, idx, entries, src, prefix, assigned, index):
         ch['epg'] = epg_id
         entry = index.get(slug)
         if entry:
-            index[slug] = (entry[0], entry[1], entry[2], entry[3], epg_id, entry[5])
+            index[slug] = (
+                entry[0], entry[1], entry[2], entry[3], epg_id, entry[5],
+                entry[6] if len(entry) > 6 else [entry[2]],
+            )
         if key and _epg_map.get(key) != {'src': src, 'cid': cid, 'name': display}:
             _epg_map[key] = {'src': src, 'cid': cid, 'name': display}
             changed = True
