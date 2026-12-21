@@ -95,6 +95,53 @@ PHOENIX_SOURCES = (
         'http://r.jdshipin.com/0Rp07',
     )),
 )
+# 实测验证可用线路（20261221）：key=(地区, _dedupe_key)，只补候选，不改频道结构。
+# 增量=原网关不可播、该线路路由器侧实测可播；加速=原可播但该线路明显更快。
+# 全部经路由器 passwall 真实路径验证（首片下载成功），非仅 Mac 直连；4gtv 线路已全死不采用。
+VERIFIED_STREAMS = {
+    ('香港', '星河'): 'http://112.92.129.96:9898/hls/122/index.m3u8',
+    ('香港', '凤凰电影'): 'http://221.7.175.154:8445/tsfile/live/1022_1.m3u8?key=txiptv&playlive=1&authid=0',
+    ('台湾', '中天新闻'): 'http://50.7.38.210:8072/ctinews/playlist.m3u8',
+    ('台湾', '中视新闻'): 'http://50.7.38.210:8072/zhongshinews_twn/playlist.m3u8',
+    ('台湾', '三立综合'): 'http://50.7.38.210:8072/sanlizhonghe/playlist.m3u8?tid=m3362167a08a014596868&ct=17874&tsum=4472a7c943b67bf52fe5e836ca9f3b6b',
+    ('台湾', '三立都会'): 'http://50.7.38.210:8072/sanlidouhui_twn/playlist.m3u8?tid=m1edef566466e&ct=18603&tsum=2c0d60d8f77bb34a41a164142275f92a&st2=1607353323&ss=43c885aa8ccfd39765ccca8fc967ee5f',
+    ('台湾', '年代新闻'): 'http://50.7.38.210:8072/niandainews_twn/playlist.m3u8',
+    ('台湾', '东森新闻'): 'http://50.7.38.210:8072/ettvnews/playlist.m3u8?tid=mcd0148723081a&ct=11534127487&tsum=a0596cb1ee5d7e49fc660ba5983f8cef',
+    ('台湾', '东森财经'): 'http://50.7.38.210:8072/ettvcaijing_twn/playlist.m3u8',
+    ('台湾', '东森综合'): 'https://hrtv.118138.xyz/hr/5Lic5qOu57u85ZCI.m3u8',
+    ('台湾', '东森戏剧'): 'http://50.7.38.210:8072/ettvdrama/playlist.m3u8?tid=mcd0148723081a&ct=11534127487&tsum=21e68f0ed10b80837d69f731f8f7b6f0',
+    ('台湾', 'bs'): 'http://50.7.38.210:8072/tvbs/playlist.m3u8',
+    ('台湾', '八大综合'): 'http://50.7.38.210:8072/badazhonghe/playlist.m3u8?tid=m1edef566466e&ct=18603&tsum=658e11d4816deae0611ac7f69bc772bc&st2=1607355381&ss=352740687ca035766595d9e73c245d13',
+    ('台湾', '纬来育乐'): 'http://50.7.38.210:8072/videolandmax/playlist.m3u8?tid=mc2ccf10825296&ct=11722670369&tsum=c5825b23ddcf4e11b350a343e614e69d',
+    ('台湾', '非凡新闻'): 'http://50.7.38.210:8072/feifannews_twn/playlist.m3u8',
+    ('美国', 'amc电影'): 'http://50.7.38.210:8072/starmoviesgold_twn/playlist.m3u8?tid=mcf8bbea8e5a04&ct=11720570279&tsum=002dd50f18cad9ba22d7c4217fc0061e',
+    ('美国', 'axn'): 'http://50.7.38.210:8072/axn_twn/playlist.m3u8?tid=mcd0148723081a&ct=11534127487&tsum=3dcf9b3181c32451c5947e3c89f5a59f',
+    ('美国', 'cinemax'): 'http://50.7.38.210:8072/cinemax_twn/playlist.m3u8?tid=mf18038aaba6311485855&ct=17874&tsum=63ee6bcdb705ee72ea3d0f0d84ed6df1',
+    ('美国', 'm'): 'http://50.7.38.210:8072/mtvhd_twn/playlist.m3u8?tid=mc2ccf10825296&ct=11722670369&tsum=70664b52411a3cc82615d4b8f95f38da',
+    ('英国', 'bbcearth'): 'http://50.7.38.210:8072/bbcearth_twn/playlist.m3u8',
+    ('综合', 'cn卡通'): 'http://50.7.38.210:8072/momo1_twn/playlist.m3u8?tid=md272f875bb6916787346&ct=17874&tsum=0c38bae20c6db7e76ad1418654c8ccd4',
+    ('香港', '翡翠'): 'https://cdn6.cc.cd/163189/fct',
+    ('香港', 'rthk31'): 'https://cdn5.163189.xyz/live/rthk31/stream.m3u8',
+    ('香港', 'rthk32'): 'https://cdn5.163189.xyz/live/rthk32/stream.m3u8',
+    ('香港', '经典'): 'https://hrtv.118138.xyz/hr/VFZC57uP5YW45Y-w.m3u8',
+    ('台湾', '三立戏剧'): 'http://61.221.215.25:8800/hls/41/index.m3u8',
+    ('台湾', '寰宇新闻'): 'http://50.7.38.210:8072/huanyuxinwen_twn/playlist.m3u8',
+    ('台湾', '东森电影'): 'https://hrtv.118138.xyz/hr/5Lic5qOu55S15b2x.m3u8',
+    ('台湾', '东森洋片'): 'https://hrtv.118138.xyz/hr/5Lic5qOu5rSL54mH.m3u8',
+    ('台湾', '民视综艺'): 'https://hrtv.118138.xyz/hr/5rCR6KeG57u86Im6.m3u8',
+    ('台湾', '纬来电影'): 'https://hrtv.118138.xyz/hr/57qs5p2l55S15b2x.m3u8',
+    ('台湾', '纬来精采'): 'http://61.221.215.25:8800/hls/48/index.m3u8',
+    ('台湾', '龙华经典'): 'https://hrtv.118138.xyz/hr/6b6Z5Y2O57uP5YW4.m3u8',
+    ('台湾', '台视综合'): 'http://50.7.38.210:8072/ttvzhonghe/playlist.m3u8',
+    ('台湾', '纬来综合'): 'http://50.7.38.210:8072/videolandzonghe/playlist.m3u8',
+    ('台湾', '三立inews'): 'http://50.7.38.210:8072/ctiasia_twn/playlist.m3u8',
+    ('台湾', '三立台湾'): 'http://50.7.38.210:8072/sanlitaiwan/playlist.m3u8',
+    ('台湾', '台视'): 'http://38.64.72.148/hls/modn/list/4013/chunklist0.m3u8',
+    ('台湾', '民视'): 'http://37.27.111.214:8080/live/6/hls.m3u8',
+    ('台湾', '爱尔达综合'): 'http://50.7.38.210:8072/eltazonghe/playlist.m3u8',
+    ('综合', 'universalaction'): 'https://d4whmvwm0rdvi.cloudfront.net/manifest/3fec3e5cac39a52b2132f9c66c83dae043dc17d4/prod_default_xumo-nbcu-linear/fd4a4071-8a85-4989-9e8b-446ace3b7127/4.m3u8',
+}
+VERIFIED_PRIO = 7
 # 源分组白名单：个别源以国内频道为主（suxuang/myIPTV 1274 条里大半是国内台），只取海外相关分组。
 SOURCE_KEEP_GROUPS = {
     'suxuang': ('港澳台频道', '港澳代理', '国际频道'),
@@ -931,12 +978,14 @@ def _build_region_groups(entries):
         slot = buckets[region].get(key)
         if slot is None:
             pref = PREFERRED_STREAMS.get((region, key), ())
+            verified = VERIFIED_STREAMS.get((region, key))
+            extra = [(VERIFIED_PRIO, verified)] if verified else []
             buckets[region][key] = {
                 'name': name,
                 'logo': source_logo,
                 'logo_prio': priority if source_logo else -1,
                 'prio': priority,
-                'urls': [(8, u) for u in pref] + [(priority, url)],
+                'urls': [(8, u) for u in pref] + extra + [(priority, url)],
             }
             continue
         slot['urls'].append((priority, url))
