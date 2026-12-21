@@ -1,6 +1,10 @@
 # ysp-live｜轻量级电视直播网关
 
 [![GitHub Stars](https://img.shields.io/github/stars/tmxk2020/ysp-live?style=for-the-badge&logo=github&label=STARS)](https://github.com/tmxk2020/ysp-live/stargazers)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
+[![Docker](https://img.shields.io/badge/docker-ready-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://github.com/tmxk2020/ysp-live)
+[![Platform](https://img.shields.io/badge/platform-OpenWrt%20%7C%20Linux-orange?style=for-the-badge)](https://github.com/tmxk2020/ysp-live)
+[![Telegram](https://img.shields.io/badge/Telegram-TMXK%E3%81%AE%E5%88%86%E4%BA%AB-2AABEE?style=for-the-badge&logo=telegram&logoColor=white)](https://t.me/tmxktg)
 
 > 为电视、手机及 IPTV 播放器打造的统一直播入口。整合多线路资源，兼顾**启动速度、播放稳定性与画面清晰度**，让直播管理更简单。
 
@@ -72,6 +76,57 @@ sh -c "$(wget -O- https://raw.githubusercontent.com/tmxk2020/ysp-live/main/insta
 | 运行诊断 | `http://设备IP:8767/diag` |
 
 将地址中的“设备IP”替换为运行 ysp-live 的设备局域网 IP。
+
+## 常见问题（FAQ）
+
+<details>
+<summary>支持哪些播放器？</summary>
+
+兼容标准 M3U 订阅的播放器均可使用，例如 APTv、VLC、PotPlayer、Kodi、Tivimate 以及各类电视盒子/手机直播 App。带 EPG 与回看标签的播放器可直接显示节目指南和 7 天回看。
+
+</details>
+
+<details>
+<summary>部署后订阅打不开或没有频道？</summary>
+
+先访问 `/health` 确认服务就绪。若启用了华视界海外扩展，首次启动或重启后海外清单需 20~40 秒后台拉取，这期间 `/overseas.m3u` 可能只有文件头，稍等后重新加载订阅即可。全频道订阅 `/all.m3u` 的央视/卫视/超高清分组不受此影响。
+
+</details>
+
+<details>
+<summary>为什么有的频道换台要等几秒？</summary>
+
+海外频道打开时会逐条验证备用线路，首次启播通常多等 1~3 秒；主线路失效时网关最多筛选约 12 秒后切到可用线路，期间请耐心等待、不要频繁换台。被确认无信号的频道会临时隐藏 30 分钟。国内央视/卫视一般秒开，卫视分片已走网关中转以保证稳定性。
+
+</details>
+
+<details>
+<summary>可以部署在哪些设备上？</summary>
+
+任何可运行 Docker 且网络可达的设备都支持，包括 OpenWrt/ImmortalWrt 路由器、NAS、迷你主机、Ubuntu/Debian 等 Linux 设备。推荐使用 host 网络模式，一键脚本会自动完成安装与更新。
+
+</details>
+
+<details>
+<summary>4K/8K 频道在哪里？</summary>
+
+订阅末尾的「超高清」分组，包含 CCTV-4K、CCTV-16 4K、CCTV-8K 及多路卫视 4K；也可用 `/all.m3u?group=超高清` 单独获取。部分卫视 4K 提供双线路，同频道名连续列出，支持的播放器会自动归组并在主线路异常时切换。
+
+</details>
+
+<details>
+<summary>海外频道需要额外配置吗？</summary>
+
+海外频道为可选扩展，需先获取华视界 token 并通过环境变量启用，详见下方「华视界扩展线路」。央视、卫视与超高清频道无需任何配置，默认即可观看。海外频道能否正常播放取决于你的网络环境。
+
+</details>
+
+<details>
+<summary>频道数量为什么会变化？</summary>
+
+频道台标、节目单与数量以实际匹配和上游清单为准，会随上游资源实时浮动；这是正常现象，不代表服务异常。
+
+</details>
 
 ## 更多内容请关注
 
@@ -161,5 +216,5 @@ YSP_HSJ_TOKEN=你的token
 
 ## 免责声明
 
-本项目仅供技术学习、个人研究及合法合规的技术交流使用。项目提供的是直播网关与播放管理功能，不提供、不存储也不保证任何第三方直播内容的合法性、准确性、持续可用性或完整性。用户应自行确认所使用的直播信号及内容来源具有合法授权，并遵守所在地法律法规及相关平台服务条款。因用户自行配置、传播、使用本项目或第三方内容而产生的任何责任与风险，由用户自行承担。项目按现状提供，作者不对服务中断、线路变化、播放效果或数据损失作出保证。
+本项目仅供技术学习、个人研究及合法合规的技术交流使用。项目提供的是直播网关与播放管理功能，**不生产、不长久存储、不分发第三方直播内容**，也不保证任何第三方直播内容的合法性、准确性、持续可用性或完整性。本项目不在服务器端保存节目内容、不自建内容库、不提供点播分发；运行中仅对直播分片作短暂的内存缓存以维持播放连续性，缓存随服务重启即失效，不构成对内容的存储或再分发。用户应自行确认所使用的直播信号及内容来源具有合法授权，并遵守所在地法律法规及相关平台服务条款。因用户自行配置、传播、使用本项目或第三方内容而产生的任何责任与风险，由用户自行承担。项目按现状提供，作者不对服务中断、线路变化、播放效果或数据损失作出保证。
 
