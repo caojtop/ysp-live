@@ -58,14 +58,23 @@ import urllib.request
 DEFAULT_ENDPOINT = 'http://39.103.61.252:1230/hsj_live.php'
 DEFAULT_SOURCE_URL = 'https://iptv.445569.xyz/live.m3u'
 # 海外直连源（国内网络可达，优先 302 直链，网关零开销）
-# 每项 (标识, 地址)；四源合并后按地区重新分类。可用 YSP_HSJ_SOURCE 整体覆盖。
+# 每项 (标识, 地址)；多源合并后按地区重新分类。可用 YSP_HSJ_SOURCE 整体覆盖。
 DEFAULT_SOURCES = (
-    ('gangao', 'https://cdn.qd.je/live.m3u'),
+    ('suxuang', 'https://raw.githubusercontent.com/suxuang/myIPTV/refs/heads/main/ipv4.m3u'),
     ('gangtai', 'https://fz.tmxk.kdns.fr/%E9%A6%99%E6%B8%AF%E6%B8%AF%E5%8F%B0/live.m3u'),
     ('hrtv', 'https://hrtv.118138.xyz/tv_proxy.m3u'),
     ('huashi', 'https://445569.pages.dev/https://raw.githubusercontent.com/swhtv/111/refs/heads/main/'
                '%E5%8D%8E%E8%A7%86box%E5%8D%8E%E8%A7%86%E5%A4%A7%E5%85%A8swtv'),
 )
+# 凤凰官方直播（ifeng 自有 CDN，大陆直连稳定）：凤凰中文/资讯台的首选线路，优先于第三方源。
+IFENG_SOURCES = (
+    ('凤凰中文台', 'http://playtv-live.ifeng.com/live/06OLEGEGM4G_audio.m3u8'),
+    ('凤凰资讯台', 'http://playtv-live.ifeng.com/live/06OLEEWQKN4_audio.m3u8'),
+)
+# 源分组白名单：个别源以国内频道为主（suxuang/myIPTV 1274 条里大半是国内台），只取海外相关分组。
+SOURCE_KEEP_GROUPS = {
+    'suxuang': ('港澳台频道', '港澳代理', '国际频道'),
+}
 UA = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
     'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36'
@@ -112,18 +121,41 @@ REGION_GROUP_MAP = {
     'sw-italia': '欧洲', 'deutsch poland': '欧洲', 'sw-combodia': '东南亚',
 }
 # 频道名地区规则：(地区, 中文子串, 英文品牌词)。英文用宽松词边界，允许后接数字/小写后缀。
+# 台湾置于香港之前：TVBS 含 tvb 前缀，避免被香港规则先命中。
 REGION_NAME_RULES = (
-    ('香港', ('香港', '翡翠', '亚洲', '亚视', '港台', '有线', '明珠', '无线'), ('tvb', 'hoy', 'viutv', 'rthk', 'now')),
-    ('澳门', ('澳门', '澳视', '澳門'), ('tdm',)),
-    ('台湾', ('台湾', '台視', '台视', '中视', '华视', '民视', '三立', '东森', '中天', '壹电视', '公视', '纬来', '靖天', '非凡', '龙华', '年代'), ('tvbs', 'ttv', 'cts')),
-    ('大陆', ('央视', '卫视', '湖南', '浙江', '江苏', '广东', '北京', '上海', '东方', '山东', '四川', '深圳', '凤凰', '中国', '重温经典'), ('cctv',)),
-    ('美国', ('美国', '美洲'), ('cnn', 'fox', 'nbc', 'abc', 'cbs', 'espn', 'hbo', 'discovery', 'bloomberg', 'msnbc', 'corus', 'citytv', 'cp24')),
-    ('英国', ('英国',), ('bbc', 'itv', 'sky')),
+    ('台湾', ('台湾', '台视', '中视', '华视', '民视', '三立', '东森', '中天', '壹电视', '公视', '纬来',
+              '靖天', '非凡', '龙华', '龙祥', '年代', '八大', '爱尔达', '寰宇', '大爱', '客家', '原住',
+              '原视', '金光', '大立', '番薯'),
+     ('tvbs', 'ttv', 'cts', 'mnews', 'ebc', 'cti', 'set', 'ftv', 'pts', 'elta', 'gtv', 'inews')),
+    ('香港', ('香港', '翡翠', '亚视', '亚洲电视', '港台', '有线', '明珠', '无线', '凤凰', '美亚', '新城',
+              '千禧', '耀才', '亚洲武侠'),
+     ('tvb', 'hoy', 'viutv', 'viu', 'rthk', 'rhk', 'popc', 'thrill', 'now')),
+    ('澳门', ('澳门', '澳视', '澳亚', '莲花'), ('tdm',)),
+    ('大陆', ('央视', '卫视', '湖南', '浙江', '江苏', '广东', '广州', '北京', '上海', '东方', '山东', '四川',
+              '深圳', '中国', '重温经典', '五星体育', '咪咕', '春晚', '求索', '纪实', 'chc', '珠江',
+              '海峡', '电视剧', '点播电影', '南国都市', '爱奇艺'),
+     ('cctv', 'cgtn', 'cri', 'gsws', 'hbwshd', 'nxss')),
+    ('美国', ('美国', '美洲'), ('cnn', 'fox', 'nbc', 'abc', 'cbs', 'espn', 'hbo', 'hdo', 'discovery',
+                              'bloomberg', 'msnbc', 'corus', 'citytv', 'cp24', 'cnbc', 'oan', 'newsmax',
+                              'axn', 'showtime', 'cinemax', 'starz', 'amc', 'tnt', 'tlc', 'hgtv',
+                              'lifetime', 'syfy', 'ion', 'pbs', 'hallmark', 'mtv', 'vh1', 'bet', 'own',
+                              'a&e', 'history', 'bravo', 'tbs', 'paramount', 'fxx', 'freeform', 'nat_geo',
+                              'natgeo', 'nationalgeographic', 'animalplanet', 'investigationdiscovery',
+                              'destinationamerica', 'cookingchannel', 'food_network', 'outdoorchannel',
+                              'americanheroes', 'wetv', 'courttv', 'hln', 'fuse', 'vice', 'axstv', 'xite',
+                              'qvc', 'hsn', 'newsnation', 'weatherchannel', 'yesnetwork', 'awe')),
+    ('英国', ('英国',), ('bbc', 'itv', 'sky', 'channel4', 'channel 5', 'britbox', 'sonyone', 'traceurban',
+                       'trace', 'reuters')),
     ('日本', ('日本',), ('nhk', 'tbs', 'fuji', 'ntv')),
-    ('韩国', ('韩国', '韓國'), ('kbs', 'mbc', 'sbs', 'tvn', 'arirang')),
-    ('东南亚', ('越南', '泰国', '新加坡', '马来', '印尼', '菲律宾', '柬埔寨', '天映'), ('vtv', 'astv', 'thai')),
-    ('欧洲', ('德国', '法国', '意大利', '西班牙', '俄罗斯', '土耳其', '波兰'), ('rtve', 'rai', 'tagesschau', 'france', 'euronews', 'bein')),
-    ('拉美', ('巴西', '墨西哥', '智利', '阿根廷', '拉美'), ('brasil', 'mexico', 'chile', 'globo', 'televisa')),
+    ('韩国', ('韩国', '韓國'), ('kbs', 'mbc', 'sbs', 'tvn', 'arirang', 'jtbc')),
+    ('东南亚', ('越南', '泰国', '新加坡', '马来', '印尼', '菲律宾', '柬埔寨', '天映', '八度空间'),
+     ('vtv', 'astv', 'thai', 'cna', 'astro', 'mediacorp', 'ch5', 'ch8', 'rtm')),
+    ('欧洲', ('德国', '法国', '意大利', '西班牙', '俄罗斯', '土耳其', '波兰', '荷兰', '瑞典', '挪威', '丹麦',
+              '瑞士', '奥地利', '比利时', '葡萄牙', '希腊', '捷克', '匈牙利'),
+     ('rtve', 'rai', 'tagesschau', 'france', 'euronews', 'bein', 'dw', 'trt', 'polsat', 'tvp', 'arte',
+      'zdf', 'ard', 'rt', 'deluxe', 'dancetv', 'fashiontv', 'freshdance')),
+    ('拉美', ('巴西', '墨西哥', '智利', '阿根廷', '拉美', '哥伦比亚', '秘鲁', '委内瑞拉', '萨尔瓦多'),
+     ('brasil', 'mexico', 'chile', 'globo', 'televisa', 'estrella', 'canal')),
 )
 DEAD_TTL = 1800.0
 RELAY_TTL = 900.0
@@ -345,6 +377,7 @@ _NORM_DROP = (
     '高清', '標清', '标清', '频道', '頻道', '電視台', '电视台', '衛視', '卫视',
     '国际', '國際', '亞洲', '亚洲', 'hd', 'sd', 'fhd', 'uhd', '4k', '8k',
     'tv', 'channel', 'television', '官方', '體育', '体育', '有限公司',
+    'backup', '備用', '备用', '1080p', '720p', '576p', '480p',
 )
 _NORM_SUFFIX = ('台', '臺', '頻道', '频道', '卫视', '衛視', '电视', '電視')
 _ALIAS = {
@@ -776,11 +809,31 @@ def _entries_from_text(text):
     return out
 
 
+def _dedupe_key(name):
+    """组内去重键：剥掉「TVB/无线」等台头前缀后做宽松归一，备份线/高清线并到同一频道。"""
+    s = name or ''
+    for _ in range(3):
+        low = s.lower()
+        for prefix in ('tvb', '无线', '無綫'):
+            if low.startswith(prefix) and len(s) > len(prefix) + 1:
+                s = s[len(prefix):].lstrip()
+                break
+        else:
+            break
+    return _norm_key(s, True) or s
+
+
 def _build_region_groups(entries):
-    """把多源合并后的频道按地区分组；组内按清理后名称去重，按 REGION_ORDER 排序。"""
+    """把多源合并后的频道按地区分组；组内按归一化名称去重，按 REGION_ORDER 排序。
+
+    条目可为 4 元组 (名称, 地址, 源台标, 源分组)，或 5 元组（末位为线路优先级，越大越优先）。
+    国内（大陆）频道不进海外目录，直接丢弃。
+    """
     buckets = collections.defaultdict(dict)
     skipped = {'groups': 0, 'channels': 0}
-    for raw_name, url, source_logo, raw_group in entries:
+    for entry in entries:
+        raw_name, url, source_logo, raw_group = entry[:4]
+        priority = entry[4] if len(entry) > 4 else 0
         if _group_blocked(raw_group) or _channel_blocked(raw_name):
             skipped['channels'] += 1
             continue
@@ -788,19 +841,30 @@ def _build_region_groups(entries):
         if not name:
             continue
         region = _region_of(name, raw_group)
-        # 同名去重：优先保留带台标的条目
-        prev = buckets[region].get(name)
-        if prev and prev[2] and not source_logo:
+        if region == '大陆':
+            skipped['channels'] += 1
             continue
-        buckets[region][name] = (name, url, source_logo)
+        key = _dedupe_key(name)
+        # 同名去重：优先级高的线路优先，同级优先保留带台标的条目
+        prev = buckets[region].get(key)
+        if prev is not None:
+            if prev[3] > priority:
+                if source_logo and not prev[2]:
+                    buckets[region][key] = (prev[0], prev[1], source_logo, prev[3])
+                continue
+            if prev[3] == priority and prev[2] and not source_logo:
+                continue
+        buckets[region][key] = (name, url, source_logo, priority)
     groups = []
     for region in REGION_ORDER:
+        if region == '大陆':
+            continue
         items = buckets.get(region)
         if not items:
             continue
         channels = [
             _make_channel(region, name, url, source_logo)
-            for name, url, source_logo in items.values()
+            for name, url, source_logo, _prio in items.values()
         ]
         groups.append({'name': region, 'channels': channels})
     if not groups:
@@ -817,7 +881,11 @@ def _refresh_now(urls, now):
     errors = []
     for source_id, url in urls:
         try:
-            entries.extend(_entries_from_text(_fetch_list(url)))
+            items = _entries_from_text(_fetch_list(url))
+            keep = SOURCE_KEEP_GROUPS.get(source_id)
+            if keep:
+                items = [item for item in items if item[3] in keep]
+            entries.extend(items)
         except Exception as exc:
             errors.append('%s:%s' % (source_id, type(exc).__name__))
     if not entries:
@@ -826,6 +894,8 @@ def _refresh_now(urls, now):
             _last_error = 'all sources failed: ' + ', '.join(errors[:6])
             _refreshing = False
         return _catalog
+    # 凤凰官方直播放最前并标记最高优先级：同名频道优先走官方线路
+    entries = [(name, url, '', '香港', 1) for name, url in IFENG_SOURCES] + entries
     try:
         groups = _build_region_groups(entries)
     except HsjError as exc:

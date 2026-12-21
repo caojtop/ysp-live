@@ -1,6 +1,6 @@
 services:
   ysp-live:
-    image: ysp-live:20261220d-TMXK
+    image: ysp-live:20261220e-TMXK
     build:
       context: .
       dockerfile: Dockerfile
@@ -8,9 +8,10 @@ services:
     restart: unless-stopped
     network_mode: host
     dns:
+      # 首选路由器本机 dnsmasq：海外源域名走代理侧解析，避免直连公共 DNS 被污染
+      - ${YSP_DNS:-192.168.2.90}
       - 223.5.5.5
       - 119.29.29.29
-      - 1.1.1.1
     volumes:
       - ./data:/app/data
     environment:
