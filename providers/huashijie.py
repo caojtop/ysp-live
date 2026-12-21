@@ -606,6 +606,7 @@ class _ConnPool:
     MAX_PER_HOST = 6
     IDLE_TTL = 60.0
     MAX_BODY = 2 * 1024 * 1024  # 超过此大小的响应读完丢弃，不放回池中
+    DRAIN_LIMIT = 256 * 1024    # chunked 响应读到此上限仍无 EOF 即视为流，丢弃连接
 
     def __init__(self):
         self._idle = {}  # key -> [(conn, ts), ...]
@@ -681,29 +682,37 @@ class _PooledResponse:
         if self._closed:
             return
         self._closed = True
-        # 仅当响应体大小明确且有限时才读尽并归还；流式直播(无 Content-Length)
-        # 若在此 read() 会永久阻塞，必须直接关闭连接。
-        healthy = False
-        try:
-            clen = self.headers.get('Content-Length')
-            if clen and clen.isdigit() and int(clen) <= self._pool.MAX_BODY:
-                self._resp.read()
-                healthy = True
-        except Exception:
-            healthy = False
-        self._pool.release(self._key, self._conn, healthy)
+        self._pool.release(self._key, self._conn, _drain_healthy(self._resp, self.headers))
+
+
+def _drain_healthy(resp, headers):
+    """尽量读尽响应体，返回连接是否可安全复用。
+
+    - 有 Content-Length 且有限：按长度读尽 → 可复用。
+    - chunked / 未知长度（cdn6 的 m3u8 即此类）：读到 DRAIN_LIMIT，
+      不足上限说明遇到 EOF（有限文本）→ 可复用；达到上限说明是无限流 → 丢弃。
+      绝不用 read() 无界读取，避免直播流永久阻塞。
+    """
+    try:
+        clen = headers.get('Content-Length')
+        if clen and clen.isdigit():
+            if int(clen) > _conn_pool.MAX_BODY:
+                return False
+            resp.read()
+            return True
+        # 无 Content-Length：明确是媒体流的直接丢弃，避免 drain 一个无限流
+        ctype = (headers.get('Content-Type') or '').lower()
+        if any(t in ctype for t in ('video/', 'audio/', 'octet-stream', 'mp2t', 'mpegts')):
+            return False
+        chunk = resp.read(_conn_pool.DRAIN_LIMIT + 1)
+        return len(chunk) <= _conn_pool.DRAIN_LIMIT
+    except Exception:
+        return False
 
 
 def _drain_and_release(key, conn, resp):
     """302/错误页：体很小，读尽后归还；异常体直接关闭。"""
-    healthy = False
-    try:
-        clen = resp.headers.get('Content-Length')
-        if not clen or (clen.isdigit() and int(clen) <= _conn_pool.MAX_BODY):
-            resp.read()
-            healthy = True
-    except Exception:
-        healthy = False
+    healthy = _drain_healthy(resp, resp.headers)
     _conn_pool.release(key, conn, healthy)
 
 
