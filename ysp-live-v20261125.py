@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221q'
+__version__ = '20261221r'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -3355,6 +3355,7 @@ class Channel :
         self .bk_playlist =''
         self .gehua_playlist =''
         self .jce_fail_count =0 
+        self .backup_fail_count =0  # 备用线路(歌华/BK)连续失败次数，用于触发回切 JCE 主线路
         self .req_host =''
         self .req_proto ='http'
         self ._starting =False 
@@ -3601,6 +3602,21 @@ def gehua_refresh (ch ):
         ch .gehua_playlist =pl 
         ch .last_error =''
     return True 
+JCE_RECOVER_ENABLED =os .environ .get ('YSP_JCE_RECOVER','1').lower ()not in ('0','false','no')
+JCE_RECOVER_WAIT_MAX =12.0  # JCE 冷却剩余不超过此值时，等待其结束后回切主线路
+def _try_recover_jce (ch ,is_foreground :bool =False )->bool :
+    """备用线路连续失败且 JCE 冷却已过时，回切 JCE 主线路试一次。成功重置计数。"""
+    try :
+        ok =jce_refresh (ch ,is_foreground =is_foreground )
+    except JceClientDisconnected :
+        return False 
+    except Exception :
+        return False 
+    if ok :
+        ch .mode ='jce'
+        ch .backup_fail_count =0 
+        log (f'[{ch.slug}] 备用线路持续失败，已回切 JCE 主线路',min_interval =15.0 )
+    return bool (ok )
 def _fallback_after_jce (ch ,jce_error ,is_foreground ):
     # 线路优先级：JCE（主）→ 歌华（卫视备用）→ BK（最后兜底）。
     # BK 对多数卫视返回 403 且重试耗时长，所以歌华可用时先切歌华，歌华也失败再回退 BK。
@@ -3630,44 +3646,64 @@ def _fallback_after_jce (ch ,jce_error ,is_foreground ):
 def refresh_once (ch ,is_foreground :bool =False ):
     # 三条线路按优先级兜底：JCE（主）→ 歌华（卫视备用）→ BK（最后兜底）。
     # 歌华未覆盖的频道（央视、CETV-1、国学频道等）保持 JCE ↔ BK 双向兜底。
-    if ch.mode == 'bk':
-        try:
-            ok = bk_refresh(ch)
-        except JceClientDisconnected:
-            return False
-        except Exception as bk_error:
+    if ch.mode in ('bk', 'gehua'):
+        # 备用线路（歌华/BK）持续失败时，若 JCE 冷却已过则回切主线路，
+        # 避免一次短暂 JCE 限流导致频道永久卡在 403 备线上（JCE 早已恢复却回不去）。
+        backup_ok = False
+        first_error = None
+        if ch.mode == 'bk':
             try:
-                if _has_gehua(ch):
-                    ch.mode = 'gehua'
-                    ok = gehua_refresh(ch)
-                    if ok:
-                        log(f'[{ch.slug}] BK 暂不可用，已回退歌华备用线路', min_interval=15.0)
-                else:
-                    ok = jce_refresh(ch, is_foreground=is_foreground)
-                    if ok:
-                        ch.mode = 'jce'
-                        log(f'[{ch.slug}] BK 暂不可用，已回退 JCE 线路', min_interval=15.0)
+                backup_ok = bk_refresh(ch)
             except JceClientDisconnected:
                 return False
-            except Exception as alt_error:
-                alt_name = 'Gehua' if _has_gehua(ch) else 'JCE'
-                ch.last_error = ('BK: %s; %s: %s' % (bk_error, alt_name, alt_error))[:120]
-                log(f'[{ch.slug}] BK/{alt_name} 刷新失败: {ch.last_error}', min_interval=15.0)
-                return False
-    elif ch.mode == 'gehua':
-        try:
-            ok = gehua_refresh(ch)
-        except JceClientDisconnected:
-            return False
-        except Exception as gh_error:
-            try:
-                ch.mode = 'bk'
-                ok = bk_refresh(ch)
-                if ok:
-                    log(f'[{ch.slug}] 歌华暂不可用，已回退 BK 线路', min_interval=15.0)
             except Exception as bk_error:
-                ch.last_error = ('Gehua: %s; BK: %s' % (gh_error, bk_error))[:120]
-                log(f'[{ch.slug}] 歌华/BK 刷新失败: {ch.last_error}', min_interval=15.0)
+                first_error = bk_error
+                try:
+                    if _has_gehua(ch):
+                        ch.mode = 'gehua'
+                        backup_ok = gehua_refresh(ch)
+                        if backup_ok:
+                            log(f'[{ch.slug}] BK 暂不可用，已回退歌华备用线路', min_interval=15.0)
+                    else:
+                        backup_ok = jce_refresh(ch, is_foreground=is_foreground)
+                        if backup_ok:
+                            ch.mode = 'jce'
+                            log(f'[{ch.slug}] BK 暂不可用，已回退 JCE 线路', min_interval=15.0)
+                except JceClientDisconnected:
+                    return False
+                except Exception as alt_error:
+                    alt_name = 'Gehua' if _has_gehua(ch) else 'JCE'
+                    ch.last_error = ('BK: %s; %s: %s' % (bk_error, alt_name, alt_error))[:120]
+        else:
+            try:
+                backup_ok = gehua_refresh(ch)
+            except JceClientDisconnected:
+                return False
+            except Exception as gh_error:
+                first_error = gh_error
+                try:
+                    ch.mode = 'bk'
+                    backup_ok = bk_refresh(ch)
+                    if backup_ok:
+                        log(f'[{ch.slug}] 歌华暂不可用，已回退 BK 线路', min_interval=15.0)
+                except Exception as bk_error:
+                    ch.last_error = ('Gehua: %s; BK: %s' % (gh_error, bk_error))[:120]
+        if backup_ok:
+            ch.backup_fail_count = 0
+            ok = True
+        else:
+            ch.backup_fail_count = getattr(ch, 'backup_fail_count', 0) + 1
+            log(f'[{ch.slug}] 备用线路刷新失败 ({ch.backup_fail_count}): {ch.last_error}', min_interval=15.0)
+            # JCE 是主线路、质量最好且通常只是短暂限流。若冷却已过或即将结束，
+            # 直接等待剩余冷却后回切 JCE，避免频道长时间卡在持续 403 的备线上。
+            cd_rem =global_jce_gate .cooldown_remaining ()
+            if JCE_RECOVER_ENABLED and cd_rem <=JCE_RECOVER_WAIT_MAX :
+                if cd_rem >0 :
+                    time .sleep (cd_rem +0.2 )
+                ok =_try_recover_jce (ch ,is_foreground =is_foreground )
+                if not ok :
+                    return False 
+            else :
                 return False
     else:
         try:
