@@ -21,7 +21,7 @@ def _ch_attr(ch, key, default=""):
     return getattr(ch, key, default)
 
 
-# ========== EPG 源列表（按优先级排序，前面的先试） ==========
+# ========== EPG 源列表（按优先级排序） ==========
 EPG_SOURCE_LIST = [
     "https://epg.wwwsta.com/download/hongkong.xml",
     "https://epg.pw/xmltv/epg.xml",
@@ -30,6 +30,13 @@ EPG_SOURCE_LIST = [
 ]
 # 单个源检测超时时间（秒）
 EPG_CHECK_TIMEOUT = 5
+
+# 频道slug 与 万维EPG频道ID 的对应关系（已匹配好凤凰三台）
+EPG_ID_MAP = {
+    "phoenix": "628",          # 凤凰卫视中文台
+    "phoenix-info": "625",     # 凤凰卫视资讯台
+    "phoenix-hk": "1731"       # 凤凰卫视香港台
+}
 # ==============================================================
 
 
@@ -60,9 +67,9 @@ def _get_first_alive_epg() -> str:
 # 启动时一次性检测并选定EPG源
 CURRENT_EPG_URL = _get_first_alive_epg()
 
-# 加载3个香港台频道数据
+# 加载3个香港台频道数据（修正函数名）
 HK_MODULE = _load_hongkong()
-CHANNELS = HK_MODULE.get_channels()
+CHANNELS = HK_MODULE.get_hongkong_channels()
 
 
 class LiveHandler(BaseHTTPRequestHandler):
@@ -86,8 +93,9 @@ class LiveHandler(BaseHTTPRequestHandler):
             name = _ch_attr(ch, "name", slug)
             group = _ch_attr(ch, "group", "香港")
             stream_url = _ch_attr(ch, "url")
-            # 直接用slug作为tvg-id，和多数公共EPG源兼容
-            lines.append(f'#EXTINF:-1 tvg-id="{slug}" group-title="{group}",{name}')
+            # 从映射表取对应EPG的tvg-id
+            tvg_id = EPG_ID_MAP.get(slug, slug)
+            lines.append(f'#EXTINF:-1 tvg-id="{tvg_id}" group-title="{group}",{name}')
             lines.append(stream_url)
 
         body = "\n".join(lines).encode("utf-8")
