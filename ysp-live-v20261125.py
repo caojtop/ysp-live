@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221k'
+__version__ = '20261221l'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -4316,11 +4316,25 @@ class Handler (BaseHTTPRequestHandler ):
                 cached_age =now_ts -ch .last_built_time 
                 refresh_thread_alive =bool(ch.thread and ch.thread.is_alive())
                 refresh_recent =bool(ch.last_ok and (now_ts - ch.last_ok) <= max(10.0, REFRESH_INTERVAL * 2.5))
-            # 只复用仍在后台持续刷新的新鲜播放列表。
+            # 只复用仍在后台持续刷新的播放列表。
             # 空闲线程已退出或上游刷新停滞时，不能把旧 m3u8 直接交给首次播放请求；
             # 否则首次点击拿到过期分片，第二次重试才触发真正拉流。
-            if (cached_pl and cached_age <5.0 and refresh_thread_alive and refresh_recent
+            #
+            # stale-while-revalidate：播放器每几秒重拉一次 m3u8，若缓存稍旧就掉进
+            # ensure_channel 的 coalesce_refresh 同步等待，正好卡在 JCE 全局闸门(约10s)上，
+            # 表现为「播几十秒转圈几秒」。把可复用窗口放宽到 YSP_PLAYLIST_SWR_AGE(默认12s)，
+            # 并在缓存偏旧时异步触发一次后台刷新（先用旧列表、后台换新），播放器请求不再阻塞。
+            try :
+                swr_age =float (os .environ .get ('YSP_PLAYLIST_SWR_AGE','12.0'))
+            except (TypeError ,ValueError ):
+                swr_age =12.0 
+            if swr_age <5.0 :
+                swr_age =5.0 
+            if (cached_pl and cached_age <swr_age and refresh_thread_alive and refresh_recent
                     and '#EXTM3U' in cached_pl):
+                if cached_age >3.0 and 'trigger_background_refresh'in globals ():
+                    # 旧列表先返回给播放器，后台异步换新鲜列表；trigger 内部按 slug 去重
+                    trigger_background_refresh (ch )
                 self.send_live_playlist(ch, cached_source, cached_pl, head_only, cached=True)
                 return 
             ch .register_client (self .connection )
