@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221p'
+__version__ = '20261221q'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -3049,6 +3049,19 @@ class TsSegmentCache :
         self .curr_bytes =0 
         self .hits =0 
         self .misses =0 
+    def has (self ,key :str )->bool :
+        """预取用：检查缓存是否已存在且未过期，不计入命中率统计。"""
+        with self .lock :
+            item =self .cache .get (key )
+            if not item :
+                return False 
+            if time .time ()>item [2 ]:
+                self .cache .pop (key ,None )
+                try :self .order .remove (key )
+                except ValueError :pass 
+                self .curr_bytes -=len (item [0 ])
+                return False 
+            return True 
     def get (self ,key :str )->tuple [bytes ,dict ]|None :
         with self .lock :
             item =self .cache .get (key )
@@ -3135,6 +3148,70 @@ class TsSegmentConnPool :
         try :conn .close ()
         except Exception :pass 
 global_ts_conn_pool =TsSegmentConnPool ()
+# 分片后台预取：在 jce_refresh 拿到新分片 URL 时提前把分片拉进 RAM 缓存，
+# 让 CDN 对新 URL 的冷回源开销(~0.5s)由网关后台承担，播放器随后请求即 HIT。
+# YSP_TS_PREFETCH=0 可关闭回退。
+TS_PREFETCH_ENABLED =os .environ .get ('YSP_TS_PREFETCH','1').lower ()not in ('0','false','no')
+_prefetch_inflight :set [str ]=set ()
+_prefetch_lock =threading .Lock ()
+def prefetch_ts_segment (real_url :str )->None :
+    """后台预取单个分片进 global_ts_cache（复用 proxy.ts 回源逻辑，但不写响应）。"""
+    if not TS_PREFETCH_ENABLED or not real_url :
+        return 
+    if global_ts_cache .has (real_url ):
+        return 
+    with _prefetch_lock :
+        if real_url in _prefetch_inflight :
+            return 
+        _prefetch_inflight .add (real_url )
+    def _do ():
+        conn =None 
+        pool_key =None 
+        reusable =False 
+        try :
+            playback_headers =resolver .playback_headers_for_ts_url (real_url )if resolver else {}
+            parts =urllib .parse .urlsplit (real_url )
+            host =parts .hostname 
+            if not host :
+                return 
+            is_https =(parts .scheme =='https')
+            port =parts .port or (443 if is_https else 80 )
+            host_header =f'{host }:{parts .port }'if parts .port else host 
+            target =parts .path or '/'
+            if parts .query :
+                target +='?'+parts .query 
+            headers =_playback_request_headers (playback_headers ,{'Range':'bytes=0-'})
+            headers ['Host']=host_header 
+            headers ['Connection']='keep-alive'
+            pool_key =global_ts_conn_pool .key ('https'if is_https else 'http',host ,port )
+            conn =global_ts_conn_pool .acquire (pool_key ,15 ,is_https )
+            conn .request ('GET',target ,headers =headers )
+            resp =conn .getresponse ()
+            if resp .status not in (200 ,206):
+                return 
+            buf =bytearray ()
+            oversized =False 
+            while True :
+                chunk =resp .read (262144 )
+                if not chunk :break 
+                if len (buf )+len (chunk )>35 *1024 *1024 :
+                    oversized =True ;break 
+                buf .extend (chunk )
+            reusable =bool (getattr (resp ,'will_close',True ))==False 
+            if not oversized and buf :
+                pass_headers ={}
+                for k ,v in resp .getheaders ():
+                    if k .lower ()in ('content-type','accept-ranges','content-length'):
+                        pass_headers [k ]=v 
+                global_ts_cache .set (real_url ,bytes (buf ),pass_headers )
+        except Exception :
+            pass 
+        finally :
+            if conn is not None :
+                global_ts_conn_pool .release (pool_key ,conn ,reusable )
+            with _prefetch_lock :
+                _prefetch_inflight .discard (real_url )
+    threading .Thread (target =_do ,daemon =True ,name ='ts-prefetch').start ()
 class ChannelDirectory :
     def __init__ (self ):
         self .lock =threading .Lock ()
@@ -3422,6 +3499,7 @@ def defn_label (defn ):
     return defn or '1080p'
 def jce_refresh (ch ,is_foreground :bool =False ):
     segs =jce_fetch (ch ,is_foreground =is_foreground )
+    new_urls :list [str ]=[]
     with ch .lock :
         added =0 
         is_init =not ch .order 
@@ -3437,6 +3515,7 @@ def jce_refresh (ch ,is_foreground :bool =False ):
                 ch .segments [key ]=[ch .seq ,dur ,pdt ,url ]
                 ch .order .append (key )
                 added +=1 
+                new_urls .append (url )
                 if pdt :
                     ch .last_pdt =pdt 
         else :
@@ -3454,6 +3533,7 @@ def jce_refresh (ch ,is_foreground :bool =False ):
                 ch .seq +=1 
                 ch .segments [key ]=[ch .seq ,dur ,pdt ,url ]
                 ch .order .append (key )
+                new_urls .append (url )
                 if pdt :
                     ch .last_pdt =pdt 
                 added +=1 
@@ -3462,6 +3542,10 @@ def jce_refresh (ch ,is_foreground :bool =False ):
         ch .last_error =''
     if is_init and added :
         log (f'[{ch .slug }] {defn_label (ch .defn )} 备用流缓冲就绪 ({len (ch .segments )} 片)')
+    # 后台预取最新几片：让 CDN 新 URL 的冷回源开销在播放器请求前由网关承担。
+    if new_urls :
+        for url in new_urls [-3 :]:
+            prefetch_ts_segment (url )
     return True 
 def bk_refresh (ch ):
     global_flow_limiter .wait_slot ()
