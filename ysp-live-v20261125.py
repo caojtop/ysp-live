@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221o'
+__version__ = '20261221p'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -4127,8 +4127,10 @@ class Handler (BaseHTTPRequestHandler ):
                 if parts_url .query :
                     target +='?'+parts_url .query 
                 extra ={}
-                # 回源统一取完整分片（不带客户端 Range）：上游返回 200 才能整片入缓存，
-                # 再按客户端 Range 在本地切片返回 206，避免带 Range 的请求每次绕过缓存回源。
+                # 回源固定带 Range: bytes=0-：CDN 对带 Range 的请求走快路径（实测 ~0.1s），
+                # 对不带 Range 的完整 GET 有冷建连惩罚（实测 1.6~4.7s）。bytes=0- 返回整片 body
+                # （206 + Content-Range），仍可整片入缓存，再按客户端 Range 本地切片返回。
+                extra ['Range']='bytes=0-'
                 headers =_playback_request_headers (playback_headers ,extra )
                 headers ['Host']=host_header 
                 headers ['Connection']='keep-alive'  # 覆盖 _playback_request_headers 的 close，使连接池可复用
@@ -4166,7 +4168,7 @@ class Handler (BaseHTTPRequestHandler ):
                         try : upstream_len =int (cl_val )
                         except ValueError : pass 
                     if head_only :
-                        rng_head =parse_ts_byte_range (range_header ,upstream_len )if resp .status ==200 else None 
+                        rng_head =parse_ts_byte_range (range_header ,upstream_len )if resp .status in (200 ,206)else None 
                         if rng_head is False :
                             self .send_response (416 )
                             self .send_header ('Content-Range',f'bytes */{upstream_len }')
@@ -4185,7 +4187,7 @@ class Handler (BaseHTTPRequestHandler ):
                         self .send_header ('Cache-Control','public, max-age=300')
                         self .end_headers ()
                         return 
-                    if resp .status !=200 :
+                    if resp .status not in (200 ,206):
                         self .send_response (resp .status )
                         for k ,v in resp_headers_to_pass .items ():
                             self .send_header (k ,v )
