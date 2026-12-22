@@ -40,6 +40,7 @@ EPG_ID_MAP = {
     "fschinese": "628",
     "fshongkong": "1731",
 }
+GROUP_NAME = "香港"
 # ==========================
 
 
@@ -88,20 +89,26 @@ class LiveHandler(BaseHTTPRequestHandler):
             lines = ["#EXTM3U"]
 
         for ch in CHANNELS:
-            # 按你之前成功输出的元组顺序：name, slug, live_id, logo, group, ext
+            slug = ""
+            name = ""
+            live_id = ""
+            logo = ""
+            ext = ".flv"
+
             if isinstance(ch, (list, tuple)) and len(ch) >= 3:
-                name = ch[0]
-                slug = ch[1]
+                # 修正：匹配你实际输出顺序：slug, name, live_id, logo
+                slug = ch[0]
+                name = ch[1]
                 live_id = ch[2]
-                logo = ch[3] if len(ch) > 3 else ""
-                group = ch[4] if len(ch) > 4 else "香港"
-                ext = ch[5] if len(ch) > 5 else ".flv"
+                if len(ch) > 3:
+                    logo = ch[3]
+                if len(ch) > 4:
+                    ext = ch[4]
             elif isinstance(ch, dict):
-                name = ch.get("name", "")
                 slug = ch.get("slug", "")
+                name = ch.get("name", "")
                 live_id = ch.get("live_id", "")
                 logo = ch.get("logo", "")
-                group = ch.get("group", "香港")
                 ext = ch.get("ext", ".flv")
             else:
                 continue
@@ -110,17 +117,18 @@ class LiveHandler(BaseHTTPRequestHandler):
                 continue
 
             stream_url = f"{LIVE_URL_PREFIX}{live_id}{ext}"
-            tvg_id = EPG_ID_MAP.get(slug, slug)
+            tvg_id = EPG_ID_MAP.get(slug, "")
 
-            if logo:
-                line = (
-                    f'#EXTINF:-1 tvg-id="{tvg_id}" tvg-logo="{logo}" '
-                    f'group-title="{group}",{name}'
-                )
+            if logo and tvg_id:
+                inf = f'#EXTINF:-1 tvg-id="{tvg_id}" tvg-logo="{logo}" group-title="{GROUP_NAME}",{name}'
+            elif tvg_id:
+                inf = f'#EXTINF:-1 tvg-id="{tvg_id}" group-title="{GROUP_NAME}",{name}'
+            elif logo:
+                inf = f'#EXTINF:-1 tvg-logo="{logo}" group-title="{GROUP_NAME}",{name}'
             else:
-                line = f'#EXTINF:-1 tvg-id="{tvg_id}" group-title="{group}",{name}'
+                inf = f'#EXTINF:-1 group-title="{GROUP_NAME}",{name}'
 
-            lines.append(line)
+            lines.append(inf)
             lines.append(stream_url)
 
         body = "\n".join(lines).encode("utf-8")
