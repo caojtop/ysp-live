@@ -93,7 +93,9 @@ class LiveHandler(BaseHTTPRequestHandler):
         else:
             lines = ["#EXTM3U"]
 
-        for ch in CHANNELS:
+        for idx, ch in enumerate(CHANNELS):
+            print(f"DEBUG channel[{idx}] type={type(ch)} val={repr(ch)}")
+
             if not isinstance(ch, dict):
                 continue
 
@@ -104,7 +106,7 @@ class LiveHandler(BaseHTTPRequestHandler):
             live_id = safe_get(ch, "live_id")
             ext = safe_get(ch, "ext", ".flv")
 
-            if not live_id:
+            if not live_id or not name:
                 continue
 
             stream_url = f"{LIVE_URL_PREFIX}{live_id}{ext}"
