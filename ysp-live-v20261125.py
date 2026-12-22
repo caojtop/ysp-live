@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221m'
+__version__ = '20261221n'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -3310,9 +3310,12 @@ def jce_fetch (ch ,is_foreground :bool =False ):
             cached_url =ch .jce_m3u8_url
             soft_exp =ch .jce_url_soft_expire
             hard_exp =ch .jce_url_hard_expire
+        # 冷却期前台也复用 25s 硬缓存兜底：软缓存 8s < 全局闸门冷却 10.25s，
+        # 若前台在冷却期不复用就会抛 JceRateLimited 切到已失效的歌华/BK 备线导致转圈。
+        # 复用的旧签名 m3u8 若拉取失败，下方 used_cached 分支会清空缓存并重新签名重试。
         can_reuse =bool (cached_url )and (
             now_f <soft_exp
-            or (now_f <hard_exp and (not is_foreground )and global_jce_gate .cooldown_remaining ()>0.0 )
+            or (now_f <hard_exp and global_jce_gate .cooldown_remaining ()>0.0 )
         )
         if can_reuse and attempt ==0 :
             m3u8_url =cached_url
