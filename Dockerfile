@@ -11,15 +11,9 @@ RUN if [ -f /etc/apk/repositories ]; then sed -i 's#dl-cdn.alpinelinux.org#mirro
     echo "Asia/Shanghai" > /etc/timezone && \
     mkdir -p /app /app/data
 WORKDIR /app
-COPY ysp-live-v20261125.py /app/ysp-live-v20261125.py
-COPY ysp-engine.js /app/ysp-engine.js
 
 COPY hongkong.py /app/hongkong.py
 COPY main.py /app/main.py
-COPY check_v20261125_startup.py /app/check_v20261125_startup.py
-COPY providers /app/providers
-COPY logos /app/logos
-RUN ln -sf /app/ysp-live-v20261125.py /app/ysp-live.py
 
 EXPOSE 8767
 VOLUME ["/app/data"]
