@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221n'
+__version__ = '20261221o'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -3098,6 +3098,43 @@ class TsSegmentCache :
             'hit_rate':f"{round (self .hits /total *100 ,1 )}%"
             }
 global_ts_cache =TsSegmentCache (max_mb =200 )
+class TsSegmentConnPool :
+    """proxy.ts 分片回源 keep-alive 连接池：新分片首次回源复用 TCP/TLS 连接，消除握手开销。
+    按 (scheme,host,port) 分组；分片响应在网关内完整读完到 EOF，连接干净可归还。
+    YSP_TS_POOL=0 可关闭回退到每次新建连接。
+    """
+    MAX_PER_HOST =8 
+    IDLE_TTL =45.0 
+    def __init__ (self ):
+        self ._idle ={}
+        self ._lock =threading .Lock ()
+        self .enabled =os .environ .get ('YSP_TS_POOL','1').lower ()not in ('0','false','no')
+    @staticmethod 
+    def key (scheme ,host ,port ):
+        return ((scheme or 'http').lower (),host .lower (),port )
+    def acquire (self ,key ,timeout ,is_https ):
+        if self .enabled :
+            with self ._lock :
+                bucket =self ._idle .get (key ,[])
+                while bucket :
+                    conn ,ts =bucket .pop ()
+                    if time .monotonic ()-ts <self .IDLE_TTL :
+                        return conn 
+                    try :conn .close ()
+                    except Exception :pass 
+        if is_https :
+            return http .client .HTTPSConnection (key [1],key [2],timeout =timeout ,context =ssl .create_default_context ())
+        return http .client .HTTPConnection (key [1],key [2],timeout =timeout )
+    def release (self ,key ,conn ,reusable =True ):
+        if self .enabled and reusable and not getattr (conn ,'_ysp_will_close',False ):
+            with self ._lock :
+                bucket =self ._idle .setdefault (key ,[])
+                if len (bucket )<self .MAX_PER_HOST :
+                    bucket .append ((conn ,time .monotonic ()))
+                    return 
+        try :conn .close ()
+        except Exception :pass 
+global_ts_conn_pool =TsSegmentConnPool ()
 class ChannelDirectory :
     def __init__ (self ):
         self .lock =threading .Lock ()
@@ -4094,19 +4131,35 @@ class Handler (BaseHTTPRequestHandler ):
                 # 再按客户端 Range 在本地切片返回 206，避免带 Range 的请求每次绕过缓存回源。
                 headers =_playback_request_headers (playback_headers ,extra )
                 headers ['Host']=host_header 
-                if is_https :
-                    conn =http .client .HTTPSConnection (host ,port ,timeout =30 ,context =ssl .create_default_context ())
-                else :
-                    conn =http .client .HTTPConnection (host ,port ,timeout =30 )
+                headers ['Connection']='keep-alive'  # 覆盖 _playback_request_headers 的 close，使连接池可复用
+                req_method ='HEAD'if head_only else 'GET'
+                pool_key =global_ts_conn_pool .key ('https'if is_https else 'http',host ,port )
+                conn =None ;resp =None 
+                for up_attempt in (0 ,1 ):
+                    conn =global_ts_conn_pool .acquire (pool_key ,30 ,is_https )
+                    try :
+                        conn .request (req_method ,target ,headers =headers )
+                        resp =conn .getresponse ()
+                        resp_headers_to_pass ={}
+                        for k ,v in resp .getheaders ():
+                            kl =k .lower ()
+                            if kl in ('content-type','content-range','accept-ranges','content-length','location'):
+                                resp_headers_to_pass [k ]=v 
+                        break 
+                    except (http .client .RemoteDisconnected ,http .client .BadStatusLine ,ConnectionResetError ,BrokenPipeError ):
+                        conn ._ysp_will_close =True 
+                        global_ts_conn_pool .release (pool_key ,conn ,False )
+                        conn =None 
+                        if up_attempt ==0 :
+                            continue 
+                        raise 
+                    except Exception :
+                        if conn is not None :
+                            conn ._ysp_will_close =True 
+                            global_ts_conn_pool .release (pool_key ,conn ,False )
+                        raise 
                 try :
-                    req_method ='HEAD'if head_only else 'GET'
-                    conn .request (req_method ,target ,headers =headers )
-                    resp =conn .getresponse ()
-                    resp_headers_to_pass ={}
-                    for k ,v in resp .getheaders ():
-                        kl =k .lower ()
-                        if kl in ('content-type','content-range','accept-ranges','content-length','location'):
-                            resp_headers_to_pass [k ]=v 
+                    conn ._ysp_will_close =bool (getattr (resp ,'will_close',True ))
                     upstream_len =0 
                     cl_val =resp_headers_to_pass .get ('Content-Length')or resp_headers_to_pass .get ('content-length')
                     if cl_val :
@@ -4188,7 +4241,8 @@ class Handler (BaseHTTPRequestHandler ):
                     if out_bytes :
                         self .wfile .write (out_bytes )
                 finally :
-                    conn .close ()
+                    if conn is not None :
+                        global_ts_conn_pool .release (pool_key ,conn ,not is_oversized if 'is_oversized'in locals ()else True )
             except (BrokenPipeError ,ConnectionResetError ):
                 pass 
             except Exception as e :
