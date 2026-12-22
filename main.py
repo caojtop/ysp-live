@@ -28,6 +28,7 @@ def _get_channels_from_module(module):
 
 # ========== 配置 ==========
 LIVE_URL_PREFIX = "https://live.fengshows.com/fhd/"
+FIX_EXT = ".flv"
 
 EPG_SOURCE_LIST = [
     "https://epg.wwwsta.com/download/hongkong.xml",
@@ -93,30 +94,25 @@ class LiveHandler(BaseHTTPRequestHandler):
             name = ""
             live_id = ""
             logo = ""
-            ext = ".flv"
 
             if isinstance(ch, (list, tuple)) and len(ch) >= 3:
-                # 修正：匹配你实际输出顺序：slug, name, live_id, logo
                 slug = ch[0]
                 name = ch[1]
                 live_id = ch[2]
                 if len(ch) > 3:
                     logo = ch[3]
-                if len(ch) > 4:
-                    ext = ch[4]
             elif isinstance(ch, dict):
                 slug = ch.get("slug", "")
                 name = ch.get("name", "")
                 live_id = ch.get("live_id", "")
                 logo = ch.get("logo", "")
-                ext = ch.get("ext", ".flv")
             else:
                 continue
 
             if not live_id or not name:
                 continue
 
-            stream_url = f"{LIVE_URL_PREFIX}{live_id}{ext}"
+            stream_url = f"{LIVE_URL_PREFIX}{live_id}{FIX_EXT}"
             tvg_id = EPG_ID_MAP.get(slug, "")
 
             if logo and tvg_id:
