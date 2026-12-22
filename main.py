@@ -12,12 +12,6 @@ def _load_hongkong():
     return module
 
 
-def safe_get(ch, key, default=""):
-    if isinstance(ch, dict):
-        return ch.get(key, default)
-    return default
-
-
 def _get_channels_from_module(module):
     for func_name in ["get_hongkong_channels", "get_channels", "get_channel_list"]:
         if hasattr(module, func_name):
@@ -93,18 +87,24 @@ class LiveHandler(BaseHTTPRequestHandler):
         else:
             lines = ["#EXTM3U"]
 
-        for idx, ch in enumerate(CHANNELS):
-            print(f"DEBUG channel[{idx}] type={type(ch)} val={repr(ch)}")
-
-            if not isinstance(ch, dict):
+        for ch in CHANNELS:
+            # 按你之前成功输出的元组顺序：name, slug, live_id, logo, group, ext
+            if isinstance(ch, (list, tuple)) and len(ch) >= 3:
+                name = ch[0]
+                slug = ch[1]
+                live_id = ch[2]
+                logo = ch[3] if len(ch) > 3 else ""
+                group = ch[4] if len(ch) > 4 else "香港"
+                ext = ch[5] if len(ch) > 5 else ".flv"
+            elif isinstance(ch, dict):
+                name = ch.get("name", "")
+                slug = ch.get("slug", "")
+                live_id = ch.get("live_id", "")
+                logo = ch.get("logo", "")
+                group = ch.get("group", "香港")
+                ext = ch.get("ext", ".flv")
+            else:
                 continue
-
-            slug = safe_get(ch, "slug")
-            name = safe_get(ch, "name")
-            group = safe_get(ch, "group", "香港")
-            logo = safe_get(ch, "logo")
-            live_id = safe_get(ch, "live_id")
-            ext = safe_get(ch, "ext", ".flv")
 
             if not live_id or not name:
                 continue
