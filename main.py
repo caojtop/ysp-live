@@ -21,6 +21,29 @@ def _ch_attr(ch, key, default=""):
     return getattr(ch, key, default)
 
 
+def _get_channels_from_module(module: ModuleType):
+    """兼容多种常见的频道导出方式，自动匹配"""
+    # 依次尝试不同的函数名
+    for func_name in ["get_hongkong_channels", "get_channels", "get_channel_list"]:
+        if hasattr(module, func_name):
+            func = getattr(module, func_name)
+            if callable(func):
+                return func()
+    
+    # 尝试直接读取频道列表变量
+    for var_name in ["CHANNELS", "channels", "channel_list"]:
+        if hasattr(module, var_name):
+            data = getattr(module, var_name)
+            if isinstance(data, (list, tuple)):
+                return list(data)
+    
+    # 都找不到则抛出明确错误
+    raise AttributeError(
+        "无法在 hongkong.py 中找到频道数据，"
+        f"可用属性: {[x for x in dir(module) if not x.startswith('_')]}"
+    )
+
+
 # ========== EPG 源列表（按优先级排序） ==========
 EPG_SOURCE_LIST = [
     "https://epg.wwwsta.com/download/hongkong.xml",
@@ -31,7 +54,7 @@ EPG_SOURCE_LIST = [
 # 单个源检测超时时间（秒）
 EPG_CHECK_TIMEOUT = 5
 
-# 频道slug 与 万维EPG频道ID 的对应关系（已匹配好凤凰三台）
+# 频道slug 与 EPG频道ID 的对应关系
 EPG_ID_MAP = {
     "phoenix": "628",          # 凤凰卫视中文台
     "phoenix-info": "625",     # 凤凰卫视资讯台
@@ -67,9 +90,9 @@ def _get_first_alive_epg() -> str:
 # 启动时一次性检测并选定EPG源
 CURRENT_EPG_URL = _get_first_alive_epg()
 
-# 加载3个香港台频道数据（修正函数名）
+# 加载3个香港台频道数据（自动兼容多种函数名）
 HK_MODULE = _load_hongkong()
-CHANNELS = HK_MODULE.get_hongkong_channels()
+CHANNELS = _get_channels_from_module(HK_MODULE)
 
 
 class LiveHandler(BaseHTTPRequestHandler):
@@ -125,6 +148,7 @@ def main() -> int:
         print(f"当前EPG: {CURRENT_EPG_URL}")
     else:
         print("当前EPG: 无可用源")
+    print(f"已加载频道数: {len(CHANNELS)}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
