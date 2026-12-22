@@ -1,9 +1,7 @@
 import sys
-import socket
 import importlib.util
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.request import Request, urlopen
-from types import ModuleType
 
 
 def _load_hongkong():
@@ -14,47 +12,48 @@ def _load_hongkong():
     return module
 
 
+def safe_get(ch, key, default=""):
+    if isinstance(ch, dict):
+        return ch.get(key, default)
+    return default
+
+
 def _get_channels_from_module(module):
     for func_name in ["get_hongkong_channels", "get_channels", "get_channel_list"]:
         if hasattr(module, func_name):
-            func = getattr(module, func_name)
-            if callable(func):
-                return func()
-    for var_name in ["CHANNELS", "channels", "channel_list", "hongkong_channels"]:
+            f = getattr(module, func_name)
+            if callable(f):
+                return list(f())
+    for var_name in ["CHANNELS", "channels", "channel_list"]:
         if hasattr(module, var_name):
             data = getattr(module, var_name)
             if isinstance(data, (list, tuple)):
                 return list(data)
-    raise AttributeError("无法从 hongkong.py 读取频道列表")
+    raise AttributeError("无法读取 hongkong.py 频道列表")
 
 
-# ========== 配置区 ==========
-# 凤凰直播流地址前缀
+# ========== 配置 ==========
 LIVE_URL_PREFIX = "https://live.fengshows.com/fhd/"
 
-# EPG源列表（按优先级排序）
 EPG_SOURCE_LIST = [
     "https://epg.wwwsta.com/download/hongkong.xml",
     "https://epg.pw/xmltv/epg.xml",
 ]
 EPG_CHECK_TIMEOUT = 10
 
-# 频道slug 与 万维EPG频道ID 精准映射（已核对源内ID）
 EPG_ID_MAP = {
-    "fsinfo": "625",       # 凤凰资讯台
-    "fschinese": "628",    # 凤凰中文台
-    "fshongkong": "1731"   # 凤凰香港台
+    "fsinfo": "625",
+    "fschinese": "628",
+    "fshongkong": "1731",
 }
-# ========================
+# ==========================
 
 
 def _check_epg_alive(url: str) -> bool:
-    """优化检测：普通GET流式读取，避免Range不支持导致的误判"""
     try:
         req = Request(url, method="GET")
         req.add_header("User-Agent", "Mozilla/5.0 (compatible; EPG-Checker)")
         resp = urlopen(req, timeout=EPG_CHECK_TIMEOUT)
-        # 只读取前512字节确认可访问，不下载完整文件
         resp.read(512)
         resp.close()
         return resp.status == 200
@@ -74,10 +73,7 @@ def _get_first_alive_epg() -> str:
     return ""
 
 
-# 启动时选定EPG源
 CURRENT_EPG_URL = _get_first_alive_epg()
-
-# 加载频道数据
 HK_MODULE = _load_hongkong()
 CHANNELS = _get_channels_from_module(HK_MODULE)
 
@@ -98,29 +94,31 @@ class LiveHandler(BaseHTTPRequestHandler):
             lines = ["#EXTM3U"]
 
         for ch in CHANNELS:
-            # 直接按键取值，精准匹配已知字典结构，杜绝字段错位
-            slug = ch["slug"]
-            name = ch["name"]
-            group = ch.get("group", "香港")
-            logo = ch.get("logo", "")
-            live_id = ch["live_id"]
-            ext = ch.get("ext", ".flv")
+            if not isinstance(ch, dict):
+                continue
 
-            # 拼接完整播放地址
+            slug = safe_get(ch, "slug")
+            name = safe_get(ch, "name")
+            group = safe_get(ch, "group", "香港")
+            logo = safe_get(ch, "logo")
+            live_id = safe_get(ch, "live_id")
+            ext = safe_get(ch, "ext", ".flv")
+
+            if not live_id:
+                continue
+
             stream_url = f"{LIVE_URL_PREFIX}{live_id}{ext}"
-
-            # EPG频道ID
             tvg_id = EPG_ID_MAP.get(slug, slug)
 
-            # 标准M3U格式：tvg-id / tvg-logo / group-title / 频道名
             if logo:
-                lines.append(
-                    f'#EXTINF:-1 tvg-id="{tvg_id}" tvg-logo="{logo}" group-title="{group}",{name}'
+                line = (
+                    f'#EXTINF:-1 tvg-id="{tvg_id}" tvg-logo="{logo}" '
+                    f'group-title="{group}",{name}'
                 )
             else:
-                lines.append(
-                    f'#EXTINF:-1 tvg-id="{tvg_id}" group-title="{group}",{name}'
-                )
+                line = f'#EXTINF:-1 tvg-id="{tvg_id}" group-title="{group}",{name}'
+
+            lines.append(line)
             lines.append(stream_url)
 
         body = "\n".join(lines).encode("utf-8")
@@ -142,18 +140,13 @@ class LiveHandler(BaseHTTPRequestHandler):
         pass
 
 
-def main() -> int:
+def main():
     server = HTTPServer(("0.0.0.0", 8767), LiveHandler)
     print("\n" + "=" * 50)
     print("服务已启动 端口: 8767")
     print("订阅地址: http://127.0.0.1:8767/all.m3u")
-    if CURRENT_EPG_URL:
-        print(f"当前EPG: {CURRENT_EPG_URL}")
-    else:
-        print("当前EPG: 无可用源")
+    print(f"当前EPG: {CURRENT_EPG_URL or '无可用源'}")
     print(f"已加载频道数: {len(CHANNELS)}")
-    for ch in CHANNELS:
-        print(f"  - {ch['name']} ({ch['slug']})")
     print("=" * 50)
     try:
         server.serve_forever()
