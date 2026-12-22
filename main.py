@@ -6,7 +6,7 @@ from urllib.request import Request, urlopen
 from types import ModuleType
 
 
-def _load_hongkong() -> ModuleType:
+def _load_hongkong():
     spec = importlib.util.spec_from_file_location("hongkong", "hongkong.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules["hongkong"] = module
@@ -14,37 +14,12 @@ def _load_hongkong() -> ModuleType:
     return module
 
 
-def _get_field(ch, *keys, index=None, default=""):
-    """兼容字典(按键)和元组(按索引)两种格式取值"""
-    if isinstance(ch, dict):
-        for key in keys:
-            val = ch.get(key)
-            if val is not None and str(val).strip() != "":
-                return val
-    elif isinstance(ch, (list, tuple)):
-        if index is not None and len(ch) > index:
-            val = ch[index]
-            if val is not None and str(val).strip() != "":
-                return val
-    else:
-        for key in keys:
-            try:
-                val = getattr(ch, key)
-                if val is not None and str(val).strip() != "":
-                    return val
-            except AttributeError:
-                continue
-    return default
-
-
-def _get_channels_from_module(module: ModuleType):
-    """自动匹配频道导出函数名"""
+def _get_channels_from_module(module):
     for func_name in ["get_hongkong_channels", "get_channels", "get_channel_list"]:
         if hasattr(module, func_name):
             func = getattr(module, func_name)
             if callable(func):
-                result = func()
-                return list(result)
+                return func()
     for var_name in ["CHANNELS", "channels", "channel_list", "hongkong_channels"]:
         if hasattr(module, var_name):
             data = getattr(module, var_name)
@@ -62,9 +37,9 @@ EPG_SOURCE_LIST = [
     "https://epg.wwwsta.com/download/hongkong.xml",
     "https://epg.pw/xmltv/epg.xml",
 ]
-EPG_CHECK_TIMEOUT = 8
+EPG_CHECK_TIMEOUT = 10
 
-# 频道slug 与 万维EPG频道ID 映射
+# 频道slug 与 万维EPG频道ID 精准映射（已核对源内ID）
 EPG_ID_MAP = {
     "fsinfo": "625",       # 凤凰资讯台
     "fschinese": "628",    # 凤凰中文台
@@ -74,12 +49,15 @@ EPG_ID_MAP = {
 
 
 def _check_epg_alive(url: str) -> bool:
+    """优化检测：普通GET流式读取，避免Range不支持导致的误判"""
     try:
         req = Request(url, method="GET")
         req.add_header("User-Agent", "Mozilla/5.0 (compatible; EPG-Checker)")
-        req.add_header("Range", "bytes=0-1023")
         resp = urlopen(req, timeout=EPG_CHECK_TIMEOUT)
-        return resp.status in (200, 206)
+        # 只读取前512字节确认可访问，不下载完整文件
+        resp.read(512)
+        resp.close()
+        return resp.status == 200
     except Exception:
         return False
 
@@ -120,24 +98,29 @@ class LiveHandler(BaseHTTPRequestHandler):
             lines = ["#EXTM3U"]
 
         for ch in CHANNELS:
-            # 兼容格式自动提取字段
-            slug = _get_field(ch, "slug", "id", index=0)
-            name = _get_field(ch, "name", "title", index=1)
-            group = _get_field(ch, "group", "category", index=3, default="香港")
-            live_id = _get_field(ch, "live_id", index=2)
-            ext = _get_field(ch, "ext", default=".flv")
+            # 直接按键取值，精准匹配已知字典结构，杜绝字段错位
+            slug = ch["slug"]
+            name = ch["name"]
+            group = ch.get("group", "香港")
+            logo = ch.get("logo", "")
+            live_id = ch["live_id"]
+            ext = ch.get("ext", ".flv")
 
-            # 拼接播放地址
-            if live_id:
-                stream_url = f"{LIVE_URL_PREFIX}{live_id}{ext}"
-            else:
-                # 如果元组里直接有地址就直接用
-                stream_url = _get_field(ch, "url", "stream_url", index=2)
+            # 拼接完整播放地址
+            stream_url = f"{LIVE_URL_PREFIX}{live_id}{ext}"
 
-            # EPG匹配
+            # EPG频道ID
             tvg_id = EPG_ID_MAP.get(slug, slug)
 
-            lines.append(f'#EXTINF:-1 tvg-id="{tvg_id}" group-title="{group}",{name}')
+            # 标准M3U格式：tvg-id / tvg-logo / group-title / 频道名
+            if logo:
+                lines.append(
+                    f'#EXTINF:-1 tvg-id="{tvg_id}" tvg-logo="{logo}" group-title="{group}",{name}'
+                )
+            else:
+                lines.append(
+                    f'#EXTINF:-1 tvg-id="{tvg_id}" group-title="{group}",{name}'
+                )
             lines.append(stream_url)
 
         body = "\n".join(lines).encode("utf-8")
@@ -169,13 +152,8 @@ def main() -> int:
     else:
         print("当前EPG: 无可用源")
     print(f"已加载频道数: {len(CHANNELS)}")
-
-    # 安全打印频道信息，兼容所有格式
-    for i, ch in enumerate(CHANNELS, 1):
-        slug = _get_field(ch, "slug", "id", index=0)
-        name = _get_field(ch, "name", "title", index=1)
-        print(f"  [{i}] {name} ({slug})")
-
+    for ch in CHANNELS:
+        print(f"  - {ch['name']} ({ch['slug']})")
     print("=" * 50)
     try:
         server.serve_forever()
