@@ -46,7 +46,7 @@ try :
     from providers import gehuaws as _gehuaws 
 except Exception :
     _gehuaws =None 
-__version__ = '20261221l'
+__version__ = '20261221m'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -727,6 +727,39 @@ def rewrite_playlist_urls (text :str ,base_url :str )->str :
     return ''.join ((ln +'\n'for ln in out ))
 def header_value_clean (value :str )->str :
     return value .replace ('\r','').replace ('\n','')
+def parse_ts_byte_range (value :str |None ,total :int )->tuple [int ,int ]|None |bool :
+    """解析 HTTP Range(bytes=)。返回 (start,end)=206 切片；None=整段/无效按 200；False=越界 416。"""
+    if not value or total <=0 :
+        return None 
+    value =value .strip ()
+    if not value .lower ().startswith ('bytes='):
+        return None 
+    spec =value [6 :].strip ()
+    if ',' in spec or '-' not in spec :
+        return None 
+    s ,_ ,e =spec .partition ('-')
+    s =s .strip ();e =e .strip ()
+    try :
+        if not s and not e :
+            return None 
+        if not s :
+            n =int (e )
+            if n <=0 :
+                return None 
+            start =max (0 ,total -n );end =total -1 
+        else :
+            start =int (s );end =int (e )if e else total -1 
+    except ValueError :
+        return None 
+    if start <0 :
+        return None 
+    if start >=total :
+        return False 
+    if end >=total :
+        end =total -1 
+    if end <start :
+        return None 
+    return (start ,end )
 def form_urlencode_value (s :str )->str :
     out =[]
     for byte in s .encode ('utf-8'):
@@ -3996,19 +4029,43 @@ class Handler (BaseHTTPRequestHandler ):
                 self ._send (400 ,f'{err }\n',head_only =head_only )
                 return 
             range_header =self .headers .get ('Range')
-            cached_item =global_ts_cache .get (real_url )if not range_header else None 
+            cached_item =global_ts_cache .get (real_url )
             if cached_item is not None :
                 cached_bytes ,cached_headers =cached_item 
+                total =len (cached_bytes )
+                rng =parse_ts_byte_range (range_header ,total )
+                if rng is False :
+                    try :
+                        self .send_response (416 )
+                        self .send_header ('Content-Range',f'bytes */{total }')
+                        self .send_header ('X-Cache','HIT-RAM')
+                        self .send_header ('Access-Control-Allow-Origin','*')
+                        self .end_headers ()
+                    except (BrokenPipeError ,ConnectionResetError ):
+                        pass 
+                    return 
+                if rng is None :
+                    out_bytes ,status =cached_bytes ,200 
+                else :
+                    s ,e =rng 
+                    out_bytes ,status =cached_bytes [s :e +1 ],206 
                 try :
-                    self .send_response (200 )
+                    self .send_response (status )
                     for k ,v in cached_headers .items ():
+                        kl =k .lower ()
+                        if kl in ('content-length','content-range','transfer-encoding'):
+                            continue 
                         self .send_header (k ,v )
+                    self .send_header ('Content-Length',str (len (out_bytes )))
+                    self .send_header ('Accept-Ranges','bytes')
+                    if status ==206 :
+                        self .send_header ('Content-Range',f'bytes {s }-{e }/{total }')
                     self .send_header ('X-Cache','HIT-RAM')
                     self .send_header ('Access-Control-Allow-Origin','*')
                     self .send_header ('Cache-Control','public, max-age=300')
                     self .end_headers ()
                     if not head_only :
-                        self .wfile .write (cached_bytes )
+                        self .wfile .write (out_bytes )
                     return 
                 except (BrokenPipeError ,ConnectionResetError ):
                     return 
@@ -4030,8 +4087,8 @@ class Handler (BaseHTTPRequestHandler ):
                 if parts_url .query :
                     target +='?'+parts_url .query 
                 extra ={}
-                if range_header :
-                    extra ['Range']=header_value_clean (range_header )
+                # 回源统一取完整分片（不带客户端 Range）：上游返回 200 才能整片入缓存，
+                # 再按客户端 Range 在本地切片返回 206，避免带 Range 的请求每次绕过缓存回源。
                 headers =_playback_request_headers (playback_headers ,extra )
                 headers ['Host']=host_header 
                 if is_https :
@@ -4047,39 +4104,86 @@ class Handler (BaseHTTPRequestHandler ):
                         kl =k .lower ()
                         if kl in ('content-type','content-range','accept-ranges','content-length','location'):
                             resp_headers_to_pass [k ]=v 
-                    self .send_response (resp .status )
+                    upstream_len =0 
+                    cl_val =resp_headers_to_pass .get ('Content-Length')or resp_headers_to_pass .get ('content-length')
+                    if cl_val :
+                        try : upstream_len =int (cl_val )
+                        except ValueError : pass 
+                    if head_only :
+                        rng_head =parse_ts_byte_range (range_header ,upstream_len )if resp .status ==200 else None 
+                        if rng_head is False :
+                            self .send_response (416 )
+                            self .send_header ('Content-Range',f'bytes */{upstream_len }')
+                        else :
+                            self .send_response (resp .status )
+                            for k ,v in resp_headers_to_pass .items ():
+                                if k .lower ()=='content-range':continue 
+                                self .send_header (k ,v )
+                            if rng_head is not None :
+                                s ,e =rng_head 
+                                self .send_header ('Content-Range',f'bytes {s }-{e }/{upstream_len }')
+                                self .send_header ('Content-Length',str (e -s +1 ))
+                                self .send_header ('Accept-Ranges','bytes')
+                        self .send_header ('X-Cache','MISS-UPSTREAM')
+                        self .send_header ('Access-Control-Allow-Origin','*')
+                        self .send_header ('Cache-Control','public, max-age=300')
+                        self .end_headers ()
+                        return 
+                    if resp .status !=200 :
+                        self .send_response (resp .status )
+                        for k ,v in resp_headers_to_pass .items ():
+                            self .send_header (k ,v )
+                        self .send_header ('X-Cache','MISS-UPSTREAM')
+                        self .send_header ('Access-Control-Allow-Origin','*')
+                        self .send_header ('Cache-Control','public, max-age=300')
+                        self .end_headers ()
+                        while True :
+                            chunk =resp .read (262144 )
+                            if not chunk :break 
+                            self .wfile .write (chunk )
+                        return 
+                    body_buffer =bytearray ()
+                    is_oversized =False 
+                    while True :
+                        chunk =resp .read (262144 )
+                        if not chunk :break 
+                        if len (body_buffer )+len (chunk )<=35 *1024 *1024 :
+                            body_buffer .extend (chunk )
+                        else :
+                            is_oversized =True ;body_buffer .clear ();break 
+                    full_bytes =bytes (body_buffer )
+                    total =len (full_bytes )
+                    if not is_oversized and full_bytes and (upstream_len ==0 or total ==upstream_len ):
+                        global_ts_cache .set (real_url ,full_bytes ,resp_headers_to_pass )
+                    rng =parse_ts_byte_range (range_header ,total )
+                    if rng is False :
+                        self .send_response (416 )
+                        self .send_header ('Content-Range',f'bytes */{total }')
+                        self .send_header ('X-Cache','MISS-UPSTREAM')
+                        self .send_header ('Access-Control-Allow-Origin','*')
+                        self .end_headers ()
+                        return 
+                    if rng is None :
+                        out_bytes ,status =full_bytes ,200 
+                    else :
+                        s ,e =rng 
+                        out_bytes ,status =full_bytes [s :e +1 ],206 
+                    self .send_response (status )
                     for k ,v in resp_headers_to_pass .items ():
+                        kl =k .lower ()
+                        if kl in ('content-length','content-range','transfer-encoding'):
+                            continue 
                         self .send_header (k ,v )
+                    self .send_header ('Content-Length',str (len (out_bytes )))
+                    self .send_header ('Accept-Ranges','bytes')
+                    if status ==206 :
+                        self .send_header ('Content-Range',f'bytes {s }-{e }/{total }')
                     self .send_header ('X-Cache','MISS-UPSTREAM')
                     self .send_header ('Access-Control-Allow-Origin','*')
                     self .send_header ('Cache-Control','public, max-age=300')
                     self .end_headers ()
-                    if not head_only :
-                        body_buffer =bytearray ()
-                        is_oversized =False 
-                        expected_len =None 
-                        cl_val =resp_headers_to_pass .get ('Content-Length')or resp_headers_to_pass .get ('content-length')
-                        if cl_val :
-                            try :
-                                expected_len =int (cl_val )
-                                if expected_len >35 *1024 *1024 :
-                                    is_oversized =True 
-                            except ValueError :
-                                pass 
-                        while True :
-                            chunk =resp .read (262144 )
-                            if not chunk :
-                                break 
-                            self .wfile .write (chunk )
-                            if resp .status ==200 and not is_oversized :
-                                if len (body_buffer )+len (chunk )<=35 *1024 *1024 :
-                                    body_buffer .extend (chunk )
-                                else :
-                                    is_oversized =True 
-                                    body_buffer .clear ()
-                        if resp .status ==200 and not is_oversized and body_buffer :
-                            if expected_len is None or len (body_buffer )==expected_len :
-                                global_ts_cache .set (real_url ,bytes (body_buffer ),resp_headers_to_pass )
+                    if out_bytes :
+                        self .wfile .write (out_bytes )
                 finally :
                     conn .close ()
             except (BrokenPipeError ,ConnectionResetError ):
