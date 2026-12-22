@@ -15,26 +15,50 @@ def _load_hongkong() -> ModuleType:
     return module
 
 
-def _ch_get(ch, *keys, default=""):
-    """兼容字典/对象，按优先级尝试多个键名，返回第一个有效值"""
-    for key in keys:
-        if isinstance(ch, dict):
+def _smart_extract(ch, *candidates, index=None, default=""):
+    """
+    智能提取字段值，兼容：字典、普通对象、元组/列表
+    candidates: 尝试的键名/属性名列表
+    index: 如果是元组/列表，对应的索引
+    """
+    # 先尝试字典
+    if isinstance(ch, dict):
+        for key in candidates:
             val = ch.get(key)
-        else:
-            val = getattr(ch, key, None)
-        if val is not None and str(val).strip() != "":
-            return val
+            if val is not None and str(val).strip() != "":
+                return val
+    # 再尝试对象属性
+    else:
+        for attr in candidates:
+            try:
+                val = getattr(ch, attr)
+                if val is not None and str(val).strip() != "":
+                    return val
+            except AttributeError:
+                continue
+    # 最后尝试元组/列表索引
+    if index is not None and isinstance(ch, (list, tuple)):
+        if len(ch) > index:
+            val = ch[index]
+            if val is not None and str(val).strip() != "":
+                return val
     return default
 
 
 def _get_channels_from_module(module: ModuleType):
     """兼容多种常见的频道导出函数名"""
-    for func_name in ["get_hongkong_channels", "get_channels", "get_channel_list"]:
+    for func_name in ["get_hongkong_channels", "get_channels", "get_channel_list", "channels"]:
         if hasattr(module, func_name):
             func = getattr(module, func_name)
             if callable(func):
-                return func()
-    for var_name in ["CHANNELS", "channels", "channel_list"]:
+                result = func()
+                # 如果返回的是自定义目录对象，尝试调用all()或list()
+                if hasattr(result, "all") and callable(result.all):
+                    return list(result.all())
+                if hasattr(result, "list") and callable(result.list):
+                    return list(result.list())
+                return list(result)
+    for var_name in ["CHANNELS", "channels", "channel_list", "channel_data"]:
         if hasattr(module, var_name):
             data = getattr(module, var_name)
             if isinstance(data, (list, tuple)):
@@ -51,7 +75,7 @@ EPG_SOURCE_LIST = [
 ]
 EPG_CHECK_TIMEOUT = 5
 
-# 频道ID 与 EPG节目单ID 的对应关系
+# 频道ID 与 EPG节目单ID 的对应关系（已匹配万维节目单）
 EPG_ID_MAP = {
     "phoenix": "628",          # 凤凰卫视中文台
     "phoenix-info": "625",     # 凤凰卫视资讯台
@@ -90,6 +114,25 @@ HK_MODULE = _load_hongkong()
 CHANNELS = _get_channels_from_module(HK_MODULE)
 
 
+# ========== 启动时打印频道原始信息（方便排查） ==========
+print(f"\n已加载频道数: {len(CHANNELS)}")
+for i, ch in enumerate(CHANNELS, 1):
+    print(f"\n--- 频道 {i} 原始信息 ---")
+    print(f"  类型: {type(ch).__name__}")
+    if isinstance(ch, dict):
+        print(f"  所有键: {list(ch.keys())}")
+        print(f"  完整内容: {ch}")
+    else:
+        all_attrs = [x for x in dir(ch) if not x.startswith('_')]
+        print(f"  所有属性: {all_attrs}")
+    # 尝试提取
+    ch_id = _smart_extract(ch, "slug", "id", "channel_id", "ch_id", "tid", index=0)
+    ch_name = _smart_extract(ch, "name", "title", "channel_name", "ch_name", "cname", index=1)
+    ch_url = _smart_extract(ch, "url", "stream_url", "play_url", "source", "address", "link", index=2)
+    print(f"  提取结果 → id={ch_id}  name={ch_name}  url={ch_url[:60]+'...' if len(ch_url)>60 else ch_url}")
+# ==============================================================
+
+
 class LiveHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/all.m3u"):
@@ -106,14 +149,13 @@ class LiveHandler(BaseHTTPRequestHandler):
             lines = ["#EXTM3U"]
 
         for ch in CHANNELS:
-            # 兼容多种字段名：id/slug 都尝试
-            ch_id = _ch_get(ch, "slug", "id", "channel_id")
-            # 兼容多种字段名：name/title 都尝试
-            ch_name = _ch_get(ch, "name", "title", "channel_name")
-            ch_group = _ch_get(ch, "group", "group_title", "category", default="香港")
-            ch_url = _ch_get(ch, "url", "stream_url", "play_url", "source")
+            # 智能提取三个核心字段
+            ch_id = _smart_extract(ch, "slug", "id", "channel_id", "ch_id", "tid", index=0)
+            ch_name = _smart_extract(ch, "name", "title", "channel_name", "ch_name", "cname", index=1)
+            ch_group = _smart_extract(ch, "group", "group_title", "category", "cat", default="香港")
+            ch_url = _smart_extract(ch, "url", "stream_url", "play_url", "source", "address", "link", index=2)
 
-            # 用EPG映射表匹配节目单ID
+            # EPG ID映射
             tvg_id = EPG_ID_MAP.get(ch_id, ch_id)
             
             lines.append(f'#EXTINF:-1 tvg-id="{tvg_id}" group-title="{ch_group}",{ch_name}')
@@ -140,20 +182,14 @@ class LiveHandler(BaseHTTPRequestHandler):
 
 def main() -> int:
     server = HTTPServer(("0.0.0.0", 8767), LiveHandler)
-    print("\n服务已启动 端口: 8767")
+    print("\n" + "="*50)
+    print("服务已启动 端口: 8767")
     print("订阅地址: http://127.0.0.1:8767/all.m3u")
     if CURRENT_EPG_URL:
         print(f"当前EPG: {CURRENT_EPG_URL}")
     else:
         print("当前EPG: 无可用源")
-    
-    # 启动时打印频道信息，确认加载正确
-    print(f"\n已加载频道数: {len(CHANNELS)}")
-    for i, ch in enumerate(CHANNELS, 1):
-        ch_id = _ch_get(ch, "slug", "id", "channel_id")
-        ch_name = _ch_get(ch, "name", "title", "channel_name")
-        print(f"  [{i}] id={ch_id}  name={ch_name}")
-    
+    print("="*50)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
