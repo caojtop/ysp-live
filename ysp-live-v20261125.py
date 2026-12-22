@@ -34,7 +34,19 @@ import urllib .request
 import uuid 
 from collections import deque 
 urllib .request .install_opener (urllib .request .build_opener (urllib .request .ProxyHandler ({}))) 
-__version__ = '20261127'
+try :
+    from providers import huashijie as _hsj 
+except Exception :
+    _hsj =None 
+try :
+    from providers import zgst4k as _zgst4k 
+except Exception :
+    _zgst4k =None 
+try :
+    from providers import gehuaws as _gehuaws 
+except Exception :
+    _gehuaws =None 
+__version__ = '20261221q'
 AUTHOR_COMMUNITY ='https://t.me/+rgxyQeDLtjcxM2U1'
 AUTHOR_CHANNEL ='https://t.me/tmxktg'
 AUTHOR_NOTICE =f'''📢 TMXK 首发与更新
@@ -715,6 +727,39 @@ def rewrite_playlist_urls (text :str ,base_url :str )->str :
     return ''.join ((ln +'\n'for ln in out ))
 def header_value_clean (value :str )->str :
     return value .replace ('\r','').replace ('\n','')
+def parse_ts_byte_range (value :str |None ,total :int )->tuple [int ,int ]|None |bool :
+    """解析 HTTP Range(bytes=)。返回 (start,end)=206 切片；None=整段/无效按 200；False=越界 416。"""
+    if not value or total <=0 :
+        return None 
+    value =value .strip ()
+    if not value .lower ().startswith ('bytes='):
+        return None 
+    spec =value [6 :].strip ()
+    if ',' in spec or '-' not in spec :
+        return None 
+    s ,_ ,e =spec .partition ('-')
+    s =s .strip ();e =e .strip ()
+    try :
+        if not s and not e :
+            return None 
+        if not s :
+            n =int (e )
+            if n <=0 :
+                return None 
+            start =max (0 ,total -n );end =total -1 
+        else :
+            start =int (s );end =int (e )if e else total -1 
+    except ValueError :
+        return None 
+    if start <0 :
+        return None 
+    if start >=total :
+        return False 
+    if end >=total :
+        end =total -1 
+    if end <start :
+        return None 
+    return (start ,end )
 def form_urlencode_value (s :str )->str :
     out =[]
     for byte in s .encode ('utf-8'):
@@ -1009,6 +1054,11 @@ class Resolver :
                 app_session .linked_channels .discard (ch_slug )
     def zap_debounced (self ,channel :str )->bool :
         if channel in TRUE_4K_CHANNELS :
+            return False 
+        # cctv11/12/14/15/16/17 的 JCE 时移只返回已失效的旧回看域名（liverecord.video.cloud.cctv.com）、
+        # BK 分片 403，没有可用的 1080p 兜底；换台防抖只会先返回 503 再等 10 秒，
+        # 因此这些频道跳过防抖，直接走设备协议高码率。
+        if channel in FORCE_BK and channel in BACKEND_CHANNELS :
             return False 
         try :
             debounce =float (getattr (self .args ,'zap_debounce',10.0 ))
@@ -1942,6 +1992,25 @@ def query_param (url :str ,name :str ):
         if key ==name :
             return value 
     return None 
+# JCE 卫视时移流分片改走网关 /proxy.ts 中转：网关可实时补签/失败重试/RAM 缓存，
+# 规避播放器直连央视频 CDN 时旧签名分片 403 造成的卡顿。可用 YSP_JCE_PROXY_TS=0 关闭回退。
+JCE_PROXY_TS =os .environ .get ('YSP_JCE_PROXY_TS','1').lower ()not in ('0','false','no')
+def jce_proxy_playlist (text :str ,origin :str )->str :
+    """把 JCE 时移流分片 URL 包成网关 /proxy.ts?= 中转地址（复用央视同一机制）。"""
+    base =(origin or '').rstrip ('/')
+    if not base or not text :
+        return text 
+    out =[]
+    for line in _rs_lines (text ):
+        stripped =line .strip ()
+        if not stripped or stripped .startswith ('#'):
+            out .append (line )
+        elif is_ts_url (stripped ):
+            encoded =base64 .urlsafe_b64encode (stripped .encode ('utf-8')).rstrip (b'=')
+            out .append (f"{base }/proxy.ts?={encoded .decode ('ascii')}")
+        else :
+            out .append (line )
+    return ''.join ((ln +'\n'for ln in out ))
 def proxy_ts_token (url :str ):
     if '?'not in url :
         return None 
@@ -2145,10 +2214,14 @@ QMF_CLIENT_VER =302070
 APP_ID ,QMF_APP_ID ,QMF_PLATFORM ,BIZ_ID =('1200013',10012 ,1 ,0 )
 CHAN_ID ='50001'
 JCE_COOLDOWN_SEC =10.25
-JCE_LIVE_PAST_SEC =120
-JCE_LIVE_FUTURE_SEC =900
-JCE_LIVE_SOFT_TTL_SEC =810
-JCE_LIVE_HARD_TTL_SEC =885
+# 2026-12-19 实测：时移接口只接受窗口长度 ≤30 秒、且终点落在当前时间附近的请求
+# （[now-30, now] 成功；[-31, 0] 及更早的 [-120, +900] 均返回空地址）。
+# 返回的是固定 30 秒 VOD 窗口（约 5 片、每片 5 秒、带 PROGRAM-DATE-TIME），
+# 因此窗口缓存只能短暂复用，需按限流节奏（约 10 秒 1 次）持续刷新获取新窗口。
+JCE_LIVE_PAST_SEC =29
+JCE_LIVE_FUTURE_SEC =0
+JCE_LIVE_SOFT_TTL_SEC =8.0
+JCE_LIVE_HARD_TTL_SEC =25.0
 JCE_CATCHUP_CACHE_TTL =60.0
 JCE_CATCHUP_CACHE_MAX =128
 _JCE_HEX32_RE =re .compile (r'^[0-9a-f]{32}$',re .IGNORECASE )
@@ -2447,6 +2520,13 @@ def _jce_playlist_headers ()->dict :
 
 class DeadHostError (RuntimeError ):
     pass 
+
+class JceRateLimited (RuntimeError ):
+    """前台拉流时 JCE 限流闸门等待过久，直接改走卫视备用线路（歌华），避免换台白屏。"""
+    pass 
+
+# 前台首次拉流时 JCE 限流冷却超过该秒数则不再排队等待，直接切歌华备用线路
+JCE_FAST_FALLBACK_WAIT_SEC =1.5 
 
 def _send_jce_timeshift_once (body :bytes ,ident :dict )->dict :
     CMD =25312 
@@ -2752,7 +2832,8 @@ TVG_IDS ={
 'shanxiws':'山西卫视','qhws':'青海卫视','xizangws':'西藏卫视','xjws':'新疆卫视',
 'gsws':'甘肃卫视','guoxue':'国学'
 }
-LOGO_BASE ='https://garysclub.sharewithyou.dpdns.org/logos/ysp-live-logos'
+LOGO_BASE =os .environ .get ('YSP_LOGO_BASE','').strip ().rstrip ('/')
+LOGOS_DIR =os .path .join (os .path .dirname (os .path .abspath (__file__ )),'logos')
 UA ='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
 REFRESH_INTERVAL =5 
 IDLE_TIMEOUT =120 
@@ -2776,6 +2857,70 @@ TIMESHIFT_SUPPORTED ={
 "gzws","jxws","lnws","ahws","hebws","sdws","tjws","jlws",
 "saxws","nxws","nmgws","ynws","shanxiws","qhws","xizangws","xjws","gsws"
 }
+def huashijie_m3u_lines (proto :str ,host :str ,group_filter =None ,overseas_only :bool =False )->list [str ]:
+    if not _hsj or not _hsj .enabled ():
+        return []
+    try :
+        groups =_hsj .catalog ()
+    except Exception :
+        return []
+    out =[]
+    for grp in groups :
+        gname =grp ['name']
+        if group_filter and group_filter not in gname :
+            continue
+        if overseas_only and not _hsj .is_overseas_group (gname ):
+            continue
+        for ch in grp ['channels']:
+            if _hsj .is_dead (ch ['slug']):
+                continue
+            cname =ch ['name']
+            tid =ch .get ('epg')or ch ['slug']
+            logo_attr =f' tvg-logo="{proto }://{host }/hsj_logo/{ch ["slug"]}.png"'if ch .get ('logo')else ''
+            out .append (f'#EXTINF:-1 tvg-id="{tid }" tvg-name="{cname }"{logo_attr } group-title="{gname }",{cname }')
+            out .append (f'{proto }://{host }/{ch ["slug"]}.m3u8')
+    return out 
+
+
+def zgst4k_m3u_lines (proto :str ,host :str )->list [str ]:
+    """超高清分组（卫视之后）：3 路央视 4K/8K（复用现有线路）+ 卫视 4K（含同频道多线路）。"""
+    if not _zgst4k :
+        return []
+    out =[]
+    for slug in ('cctv4k','cctv164k','cctv8k'):
+        meta =global_channel_dir .get_meta (slug )
+        if not meta :
+            continue 
+        logo =meta ['logo']
+        if logo .startswith ('/'):
+            logo =f'{proto }://{host }{logo }'
+        attrs =f' tvg-id="{meta ["tvg_id"]}" tvg-name="{meta ["name"]}" tvg-logo="{logo }" group-title="超高清"'
+        if slug in TIMESHIFT_SUPPORTED :
+            attrs +=' catchup="append" catchup-days="7" catchup-source="?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"'
+        out .append (f'#EXTINF:-1{attrs },{meta ["name"]}')
+        out .append (f'{proto }://{host }/{slug }.m3u8')
+    for ch in _zgst4k .channel_list ():
+        base_meta =global_channel_dir .get_meta (ch ['base'])
+        tid =base_meta ['tvg_id']if base_meta else ch ['base'].upper ()
+        name =ch ['name']
+        logo =f'{proto }://{host }/logos/{ch ["slug"]}.png'
+        attrs =f' tvg-id="{tid }" tvg-name="{name }" tvg-logo="{logo }" group-title="超高清"'
+        for line_slug in [ch ['slug']]+_zgst4k .alt_lines (ch ['slug']):
+            out .append (f'#EXTINF:-1{attrs },{name }')
+            out .append (f'{proto }://{host }/{line_slug }.m3u8')
+    return out 
+
+
+def build_m3u_header (proto :str ,host :str ,with_hsj_epg :bool =False )->str :
+    url_tvg ='https://epg.zsdc.eu.org/t.xml.gz,https://epg.pw/xmltv/epg_CN.xml.gz'
+    x_tvg ='https://epg.zsdc.eu.org/t.xml.gz'
+    if with_hsj_epg :
+        local_epg =f'{proto }://{host }/hsj_epg.xml'
+        url_tvg =url_tvg +','+local_epg 
+        x_tvg =x_tvg +','+local_epg 
+    return f'#EXTM3U url-tvg="{url_tvg }" x-tvg-url="{x_tvg }"'
+
+
 def get_channel_group (slug :str )->str :
     s =ALIAS_MAP .get (slug .lower (),slug .lower ())
     if s .startswith ("cctv")or s .startswith ("cgtn"):
@@ -2904,6 +3049,19 @@ class TsSegmentCache :
         self .curr_bytes =0 
         self .hits =0 
         self .misses =0 
+    def has (self ,key :str )->bool :
+        """预取用：检查缓存是否已存在且未过期，不计入命中率统计。"""
+        with self .lock :
+            item =self .cache .get (key )
+            if not item :
+                return False 
+            if time .time ()>item [2 ]:
+                self .cache .pop (key ,None )
+                try :self .order .remove (key )
+                except ValueError :pass 
+                self .curr_bytes -=len (item [0 ])
+                return False 
+            return True 
     def get (self ,key :str )->tuple [bytes ,dict ]|None :
         with self .lock :
             item =self .cache .get (key )
@@ -2953,6 +3111,107 @@ class TsSegmentCache :
             'hit_rate':f"{round (self .hits /total *100 ,1 )}%"
             }
 global_ts_cache =TsSegmentCache (max_mb =200 )
+class TsSegmentConnPool :
+    """proxy.ts 分片回源 keep-alive 连接池：新分片首次回源复用 TCP/TLS 连接，消除握手开销。
+    按 (scheme,host,port) 分组；分片响应在网关内完整读完到 EOF，连接干净可归还。
+    YSP_TS_POOL=0 可关闭回退到每次新建连接。
+    """
+    MAX_PER_HOST =8 
+    IDLE_TTL =45.0 
+    def __init__ (self ):
+        self ._idle ={}
+        self ._lock =threading .Lock ()
+        self .enabled =os .environ .get ('YSP_TS_POOL','1').lower ()not in ('0','false','no')
+    @staticmethod 
+    def key (scheme ,host ,port ):
+        return ((scheme or 'http').lower (),host .lower (),port )
+    def acquire (self ,key ,timeout ,is_https ):
+        if self .enabled :
+            with self ._lock :
+                bucket =self ._idle .get (key ,[])
+                while bucket :
+                    conn ,ts =bucket .pop ()
+                    if time .monotonic ()-ts <self .IDLE_TTL :
+                        return conn 
+                    try :conn .close ()
+                    except Exception :pass 
+        if is_https :
+            return http .client .HTTPSConnection (key [1],key [2],timeout =timeout ,context =ssl .create_default_context ())
+        return http .client .HTTPConnection (key [1],key [2],timeout =timeout )
+    def release (self ,key ,conn ,reusable =True ):
+        if self .enabled and reusable and not getattr (conn ,'_ysp_will_close',False ):
+            with self ._lock :
+                bucket =self ._idle .setdefault (key ,[])
+                if len (bucket )<self .MAX_PER_HOST :
+                    bucket .append ((conn ,time .monotonic ()))
+                    return 
+        try :conn .close ()
+        except Exception :pass 
+global_ts_conn_pool =TsSegmentConnPool ()
+# 分片后台预取：在 jce_refresh 拿到新分片 URL 时提前把分片拉进 RAM 缓存，
+# 让 CDN 对新 URL 的冷回源开销(~0.5s)由网关后台承担，播放器随后请求即 HIT。
+# YSP_TS_PREFETCH=0 可关闭回退。
+TS_PREFETCH_ENABLED =os .environ .get ('YSP_TS_PREFETCH','1').lower ()not in ('0','false','no')
+_prefetch_inflight :set [str ]=set ()
+_prefetch_lock =threading .Lock ()
+def prefetch_ts_segment (real_url :str )->None :
+    """后台预取单个分片进 global_ts_cache（复用 proxy.ts 回源逻辑，但不写响应）。"""
+    if not TS_PREFETCH_ENABLED or not real_url :
+        return 
+    if global_ts_cache .has (real_url ):
+        return 
+    with _prefetch_lock :
+        if real_url in _prefetch_inflight :
+            return 
+        _prefetch_inflight .add (real_url )
+    def _do ():
+        conn =None 
+        pool_key =None 
+        reusable =False 
+        try :
+            playback_headers =resolver .playback_headers_for_ts_url (real_url )if resolver else {}
+            parts =urllib .parse .urlsplit (real_url )
+            host =parts .hostname 
+            if not host :
+                return 
+            is_https =(parts .scheme =='https')
+            port =parts .port or (443 if is_https else 80 )
+            host_header =f'{host }:{parts .port }'if parts .port else host 
+            target =parts .path or '/'
+            if parts .query :
+                target +='?'+parts .query 
+            headers =_playback_request_headers (playback_headers ,{'Range':'bytes=0-'})
+            headers ['Host']=host_header 
+            headers ['Connection']='keep-alive'
+            pool_key =global_ts_conn_pool .key ('https'if is_https else 'http',host ,port )
+            conn =global_ts_conn_pool .acquire (pool_key ,15 ,is_https )
+            conn .request ('GET',target ,headers =headers )
+            resp =conn .getresponse ()
+            if resp .status not in (200 ,206):
+                return 
+            buf =bytearray ()
+            oversized =False 
+            while True :
+                chunk =resp .read (262144 )
+                if not chunk :break 
+                if len (buf )+len (chunk )>35 *1024 *1024 :
+                    oversized =True ;break 
+                buf .extend (chunk )
+            reusable =bool (getattr (resp ,'will_close',True ))==False 
+            if not oversized and buf :
+                pass_headers ={}
+                for k ,v in resp .getheaders ():
+                    if k .lower ()in ('content-type','accept-ranges','content-length'):
+                        pass_headers [k ]=v 
+                global_ts_cache .set (real_url ,bytes (buf ),pass_headers )
+        except Exception :
+            pass 
+        finally :
+            if conn is not None :
+                global_ts_conn_pool .release (pool_key ,conn ,reusable )
+            with _prefetch_lock :
+                _prefetch_inflight .discard (real_url )
+    threading .Thread (target =_do ,daemon =True ,name ='ts-prefetch').start ()
 class ChannelDirectory :
     def __init__ (self ):
         self .lock =threading .Lock ()
@@ -2964,7 +3223,7 @@ class ChannelDirectory :
         for slug ,name ,sid ,pid ,defn in DEFAULT_CHANNELS :
             grp =get_channel_group (slug )
             tid =TVG_IDS .get (slug ,slug .upper ())
-            logo =f"{LOGO_BASE }/{slug }.png"
+            logo =f"{LOGO_BASE }/{slug }.png"if LOGO_BASE else f"/logos/{slug }.png"
             self .channels_meta [slug ]={
             'slug':slug ,'name':name ,'sid':sid ,'pid':pid ,'defn':defn ,
             'logo':logo ,'group':grp ,'tvg_id':tid 
@@ -3087,12 +3346,17 @@ class Channel :
         self .jce_m3u8_url =''
         self .jce_url_soft_expire =0.0 
         self .jce_url_hard_expire =0.0 
+        self .jce_dead_host_until =0.0 
         self .active_sockets :set =set ()
         self .had_client =False 
         self .last_client_left_at =0.0 
         self .bk_urls =[]
         self .bk_urls_time =0.0 
         self .bk_playlist =''
+        self .gehua_playlist =''
+        self .jce_fail_count =0 
+        self .req_host =''
+        self .req_proto ='http'
         self ._starting =False 
         self .last_built_playlist =''
         self .last_built_time =0.0 
@@ -3152,30 +3416,51 @@ def _parse_jce_playlist_segments (text :str ,base_url :str )->list :
 def jce_fetch (ch ,is_foreground :bool =False ):
     headers =_jce_playlist_headers ()
     cancel_check =(lambda :not ch .has_live_client ())if is_foreground else None
+    if time .time ()<ch .jce_dead_host_until :
+        raise DeadHostError ('dead cdn host')
     for attempt in range (2 ):
         now_f =time .time ()
         with ch .lock :
             cached_url =ch .jce_m3u8_url
             soft_exp =ch .jce_url_soft_expire
             hard_exp =ch .jce_url_hard_expire
+        # 冷却期前台也复用 25s 硬缓存兜底：软缓存 8s < 全局闸门冷却 10.25s，
+        # 若前台在冷却期不复用就会抛 JceRateLimited 切到已失效的歌华/BK 备线导致转圈。
+        # 复用的旧签名 m3u8 若拉取失败，下方 used_cached 分支会清空缓存并重新签名重试。
         can_reuse =bool (cached_url )and (
             now_f <soft_exp
-            or (now_f <hard_exp and (not is_foreground )and global_jce_gate .cooldown_remaining ()>0.0 )
+            or (now_f <hard_exp and global_jce_gate .cooldown_remaining ()>0.0 )
         )
         if can_reuse and attempt ==0 :
             m3u8_url =cached_url
             used_cached =True
         else :
+            # 卫视频道有歌华备用线路时：前台拉流若 JCE 正处于限流冷却（换台连续触发约 10 秒 1 次），
+            # 不再排队干等，直接抛出 JceRateLimited 让上层切到歌华，避免首次点击白屏 9~10 秒。
+            if (is_foreground and attempt ==0 and _gehuaws is not None
+                    and _gehuaws .has_channel (ch .slug )):
+                cd_rem =global_jce_gate .cooldown_remaining ()
+                if cd_rem >JCE_FAST_FALLBACK_WAIT_SEC :
+                    raise JceRateLimited ('JCE 限流冷却剩余 %.1fs' % cd_rem )
             now_i =int (now_f )
-            m3u8_url =jce_timeshift_url (
-                ch .pid ,ch .sid ,
-                now_i -JCE_LIVE_PAST_SEC ,now_i +JCE_LIVE_FUTURE_SEC ,
-                ch .defn ,is_foreground =is_foreground ,cancel_check =cancel_check ,
-            )
+            try :
+                m3u8_url =jce_timeshift_url (
+                    ch .pid ,ch .sid ,
+                    now_i -JCE_LIVE_PAST_SEC ,now_i +JCE_LIVE_FUTURE_SEC ,
+                    ch .defn ,is_foreground =is_foreground ,cancel_check =cancel_check ,
+                )
+            except DeadHostError :
+                # cctv11/12/14/15/16/17 及三个剧场频道的时移地址固定返回已失效的旧回看域名，
+                # 记住 10 分钟，避免每次刷新都白等限流闸门。
+                with ch .lock :
+                    ch .jce_dead_host_until =time .time ()+600.0 
+                raise 
             with ch .lock :
                 ch .jce_m3u8_url =m3u8_url
-                ch .jce_url_soft_expire =now_f +JCE_LIVE_SOFT_TTL_SEC
-                ch .jce_url_hard_expire =now_f +JCE_LIVE_HARD_TTL_SEC
+                # 用拿到地址的时刻计算缓存期（等限流闸门的时间不应算进有效期）
+                now_ok =time .time ()
+                ch .jce_url_soft_expire =now_ok +JCE_LIVE_SOFT_TTL_SEC
+                ch .jce_url_hard_expire =now_ok +JCE_LIVE_HARD_TTL_SEC
             used_cached =False
         last_err =None
         for cand in _jce_playback_candidates (m3u8_url ):
@@ -3214,6 +3499,7 @@ def defn_label (defn ):
     return defn or '1080p'
 def jce_refresh (ch ,is_foreground :bool =False ):
     segs =jce_fetch (ch ,is_foreground =is_foreground )
+    new_urls :list [str ]=[]
     with ch .lock :
         added =0 
         is_init =not ch .order 
@@ -3229,6 +3515,7 @@ def jce_refresh (ch ,is_foreground :bool =False ):
                 ch .segments [key ]=[ch .seq ,dur ,pdt ,url ]
                 ch .order .append (key )
                 added +=1 
+                new_urls .append (url )
                 if pdt :
                     ch .last_pdt =pdt 
         else :
@@ -3237,7 +3524,8 @@ def jce_refresh (ch ,is_foreground :bool =False ):
                     continue 
                 key =seg_key (url ,pdt )
                 if key in ch .segments :
-                    ch .segments [key ][3 ]=url 
+                    # 同一分片（pdt 相同）在不同窗口里的地址只差 starttime/endtime/svrtime 查询参数，
+                    # 分片内容不变且旧地址长期有效；保留首次地址，避免已下发播放列表中的分片 URL 变化。
                     continue 
                 if key in ch .seen_keys :
                     continue 
@@ -3245,6 +3533,7 @@ def jce_refresh (ch ,is_foreground :bool =False ):
                 ch .seq +=1 
                 ch .segments [key ]=[ch .seq ,dur ,pdt ,url ]
                 ch .order .append (key )
+                new_urls .append (url )
                 if pdt :
                     ch .last_pdt =pdt 
                 added +=1 
@@ -3253,6 +3542,10 @@ def jce_refresh (ch ,is_foreground :bool =False ):
         ch .last_error =''
     if is_init and added :
         log (f'[{ch .slug }] {defn_label (ch .defn )} 备用流缓冲就绪 ({len (ch .segments )} 片)')
+    # 后台预取最新几片：让 CDN 新 URL 的冷回源开销在播放器请求前由网关承担。
+    if new_urls :
+        for url in new_urls [-3 :]:
+            prefetch_ts_segment (url )
     return True 
 def bk_refresh (ch ):
     global_flow_limiter .wait_slot ()
@@ -3293,9 +3586,50 @@ def bk_refresh (ch ):
     ch .bk_urls_time =0 
     log (f'[{ch.slug}] BK 连续拉取失败: {last_err[:160]}', min_interval=10.0)
     raise RuntimeError (last_err [:120 ]or 'bk playlist failed')
+def _has_gehua (ch ):
+    return bool (_gehuaws and _gehuaws .has_channel (ch .slug ))
+def gehua_refresh (ch ):
+    # 歌华备用线路（中国视听卫视源）：由 provider 拉取上游 m3u8 并把分片改写为网关中转地址。
+    if not _has_gehua (ch ):
+        raise RuntimeError ('该频道无歌华备用线路')
+    host =ch .req_host or f'localhost:{server_port }'
+    proto =ch .req_proto or 'http'
+    pl =_gehuaws .playlist_for (ch .slug ,proto ,host )
+    if not pl or '#EXTM3U' not in pl or '#EXTINF:' not in pl :
+        raise RuntimeError ('歌华播放列表无效')
+    with ch .lock :
+        ch .gehua_playlist =pl 
+        ch .last_error =''
+    return True 
+def _fallback_after_jce (ch ,jce_error ,is_foreground ):
+    # 线路优先级：JCE（主）→ 歌华（卫视备用）→ BK（最后兜底）。
+    # BK 对多数卫视返回 403 且重试耗时长，所以歌华可用时先切歌华，歌华也失败再回退 BK。
+    if _has_gehua (ch ):
+        ch .mode = 'gehua'
+        log (f'[{ch.slug}] JCE 异常/限流，切换歌华备用线路: {type(jce_error).__name__}: {str(jce_error)[:80]}', min_interval=10.0)
+        try :
+            return gehua_refresh (ch )
+        except JceClientDisconnected :
+            return False 
+        except Exception as gh_error :
+            log (f'[{ch.slug}] 歌华备用线路不可用，回退 BK: {type(gh_error).__name__}: {str(gh_error)[:80]}', min_interval=10.0)
+            try :
+                ch .mode = 'bk'
+                return bk_refresh (ch )
+            except Exception as bk_error :
+                ch .last_error = ('JCE: %s; Gehua: %s; BK: %s' % (jce_error ,gh_error ,bk_error ))[:160]
+                ch .mode = 'gehua'
+                return False 
+    ch .mode = 'bk'
+    log (f'[{ch.slug}] JCE 异常/限流，自动切换 bkliveinfo: {type(jce_error).__name__}: {str(jce_error)[:80]}', min_interval=10.0)
+    try :
+        return bk_refresh (ch )
+    except Exception as bk_error :
+        ch .last_error = ('JCE: %s; BK: %s' % (jce_error ,bk_error ))[:120]
+        return False 
 def refresh_once (ch ,is_foreground :bool =False ):
-    # 两条线路双向兜底：JCE 任意普通异常都尝试 BK；BK 不可用时再尝试 JCE。
-    # 这避免只识别 DeadHostError，导致限流/403/超时等情况下明明有可用备用源却黑屏。
+    # 三条线路按优先级兜底：JCE（主）→ 歌华（卫视备用）→ BK（最后兜底）。
+    # 歌华未覆盖的频道（央视、CETV-1、国学频道等）保持 JCE ↔ BK 双向兜底。
     if ch.mode == 'bk':
         try:
             ok = bk_refresh(ch)
@@ -3303,29 +3637,60 @@ def refresh_once (ch ,is_foreground :bool =False ):
             return False
         except Exception as bk_error:
             try:
-                ok = jce_refresh(ch, is_foreground=is_foreground)
-                if ok:
-                    ch.mode = 'jce'
-                    log(f'[{ch.slug}] BK 暂不可用，已回退 JCE 线路', min_interval=15.0)
+                if _has_gehua(ch):
+                    ch.mode = 'gehua'
+                    ok = gehua_refresh(ch)
+                    if ok:
+                        log(f'[{ch.slug}] BK 暂不可用，已回退歌华备用线路', min_interval=15.0)
+                else:
+                    ok = jce_refresh(ch, is_foreground=is_foreground)
+                    if ok:
+                        ch.mode = 'jce'
+                        log(f'[{ch.slug}] BK 暂不可用，已回退 JCE 线路', min_interval=15.0)
             except JceClientDisconnected:
                 return False
-            except Exception as jce_error:
-                ch.last_error = ('BK: %s; JCE: %s' % (bk_error, jce_error))[:120]
-                log(f'[{ch.slug}] BK/JCE 双线路刷新失败: {ch.last_error}', min_interval=15.0)
+            except Exception as alt_error:
+                alt_name = 'Gehua' if _has_gehua(ch) else 'JCE'
+                ch.last_error = ('BK: %s; %s: %s' % (bk_error, alt_name, alt_error))[:120]
+                log(f'[{ch.slug}] BK/{alt_name} 刷新失败: {ch.last_error}', min_interval=15.0)
+                return False
+    elif ch.mode == 'gehua':
+        try:
+            ok = gehua_refresh(ch)
+        except JceClientDisconnected:
+            return False
+        except Exception as gh_error:
+            try:
+                ch.mode = 'bk'
+                ok = bk_refresh(ch)
+                if ok:
+                    log(f'[{ch.slug}] 歌华暂不可用，已回退 BK 线路', min_interval=15.0)
+            except Exception as bk_error:
+                ch.last_error = ('Gehua: %s; BK: %s' % (gh_error, bk_error))[:120]
+                log(f'[{ch.slug}] 歌华/BK 刷新失败: {ch.last_error}', min_interval=15.0)
                 return False
     else:
         try:
             ok = jce_refresh(ch, is_foreground=is_foreground)
+            if ok:
+                ch.jce_fail_count = 0
         except JceClientDisconnected:
             return False
         except Exception as jce_error:
-            ch.mode = 'bk'
-            log(f'[{ch.slug}] JCE 异常/限流，自动切换 bkliveinfo: {type(jce_error).__name__}: {jce_error}', min_interval=10.0)
-            try:
-                ok = bk_refresh(ch)
-            except Exception as bk_error:
-                ch.last_error = ('JCE: %s; BK: %s' % (jce_error, bk_error))[:120]
-                log(f'[{ch.slug}] JCE/BK 双线路刷新失败: {ch.last_error}', min_interval=15.0)
+            ch.jce_fail_count = getattr(ch, 'jce_fail_count', 0) + 1
+            with ch.lock:
+                has_jce_segments = bool(ch.segments)
+            now_f = time.time()
+            if (has_jce_segments and not isinstance(jce_error, JceRateLimited)
+                    and ch.jce_fail_count < 3 and (now_f - ch.last_ok) < 15.0):
+                # 已有可用分片时保留 JCE 线路：临时异常只需等下一轮重试，
+                # 切到歌华/BK 会让正在播放的频道断流或跳帧。
+                ch.last_error = ('JCE: %s' % (jce_error,))[:120]
+                log(f'[{ch.slug}] JCE 暂时不可用，保留现有分片等待重试: {type(jce_error).__name__}: {jce_error}', min_interval=10.0)
+                return False
+            ok = _fallback_after_jce(ch, jce_error, is_foreground)
+            if not ok:
+                log(f'[{ch.slug}] JCE/歌华/BK 刷新失败: {ch.last_error}', min_interval=15.0)
                 return False
     if ok:
         ch.last_error = ''
@@ -3338,11 +3703,21 @@ def refresh_loop (ch ):
         build_playlist (ch ,holdback =True )
         time .sleep (REFRESH_INTERVAL )
     while time .time ()-ch .last_access <IDLE_TIMEOUT :
+        # JCE 时移接口按 IP 限流（约 10 秒 1 次）。已切走的频道在无人请求时暂停后台刷新，
+        # 避免闲置频道继续占用配额、拖慢当前正在观看频道的刷新与换台。
+        # 歌华备用线路同样在无人观看时暂停，避免空闲频道持续占用上游与中转带宽。
+        if ch.mode in ('jce', 'gehua') and (time .time ()-ch .last_access )>12.0 :
+            time .sleep (2.0 )
+            continue 
         ok =refresh_once (ch ,is_foreground =False )
         if ok :
             build_playlist (ch ,holdback =True )
         fails =0 if ok else fails +1 
         time .sleep (REFRESH_INTERVAL if fails <3 else 30 )
+    # 本次观看会话结束：若当前停留在歌华/BK 备用线路，重置回 JCE，
+    # 下次重新进入该频道时仍优先尝试主线路 JCE。
+    if ch.mode == 'gehua' or (ch.mode == 'bk' and ch.slug not in FORCE_BK):
+        ch.mode = 'jce'
     log (f'[{ch .slug }] 空闲超时，已停止后台拉取',min_interval =10.0 )
 def ensure_channel (ch ):
     now =time .time ()
@@ -3353,17 +3728,23 @@ def ensure_channel (ch ):
             wait_only =True 
         else :
             thread_dead =ch .thread is None or not ch .thread .is_alive ()
-            cache_stale =now -ch .last_ok >IDLE_TIMEOUT or (not ch .segments and (not ch .bk_playlist ))
+            cache_stale =now -ch .last_ok >IDLE_TIMEOUT or (not ch .segments and (not ch .bk_playlist )and (not ch .gehua_playlist ))
+            jce_stale =ch.mode == 'jce' and bool (ch.segments) and (now - ch.last_ok) > 15.0
             if cache_stale :
                 ch .segments .clear ()
                 ch .order .clear ()
                 ch .seen_keys .clear ()
                 ch .last_pdt =''
                 ch .bk_playlist =''
+                ch .gehua_playlist =''
+                ch .jce_fail_count =0
+                # 空闲超时后的新会话重新从 JCE 主线路开始（FORCE_BK 强制 BK 的频道保持不变）
+                if ch .mode == 'gehua' or (ch .mode == 'bk' and ch .slug not in FORCE_BK ):
+                    ch .mode = 'jce'
                 need_fetch =True 
             else :
                 need_fetch =False 
-            if need_fetch or thread_dead :
+            if need_fetch or thread_dead or jce_stale :
                 ch ._starting =True 
             else :
                 return 
@@ -3373,8 +3754,11 @@ def ensure_channel (ch ):
     try :
         if need_fetch :
             coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =15.0 )
+        elif jce_stale :
+            # 已有旧分片可播：最多等 3 秒拿新窗口，拿不到就先用旧分片起播，后台继续刷新补齐。
+            coalesce_refresh (ch .slug ,lambda :refresh_once (ch ,is_foreground =True ),timeout =3.0 )
         with ch .lock :
-            has_data =bool (ch .segments or ch .bk_playlist )
+            has_data =bool (ch .segments or ch .bk_playlist or ch .gehua_playlist )
         if thread_dead and has_data :
             ch .thread =threading .Thread (target =refresh_loop ,args =(ch ,),daemon =True )
             ch .thread .start ()
@@ -3383,8 +3767,15 @@ def ensure_channel (ch ):
             ch ._starting =False 
 def build_playlist (ch ,holdback :bool =True ):
     with ch .lock :
-        if ch .mode =='bk':
-            res =ch .bk_playlist or None 
+        if ch.mode == 'gehua' and ch.gehua_playlist:
+            res =ch .gehua_playlist 
+            if res :
+                ch .last_built_playlist =res 
+                ch.last_built_source = 'gehua'
+                ch .last_built_time =time .time ()
+            return res 
+        if ch.mode == 'bk' and ch.bk_playlist:
+            res =ch .bk_playlist 
             if res :
                 ch .last_built_playlist =res 
                 ch.last_built_source = 'bk'
@@ -3394,7 +3785,9 @@ def build_playlist (ch ,holdback :bool =True ):
         segs =[ch .segments [k ]for k in keys if k in ch .segments ]
     if not segs :
         return None 
-    if holdback and len (segs )>=4 :
+    # 30 秒时移窗口一次只有 4~5 片，缓冲不足 6 片时全部下发，避免首屏只剩 2~3 片；
+    # 稳定积累后再扣留最新 1 片作为抖动缓冲。
+    if holdback and len (segs )>=6 :
         display_segs =segs [:-1 ]
     else :
         display_segs =segs 
@@ -3527,15 +3920,17 @@ class Handler (BaseHTTPRequestHandler ):
         self .do_GET (head_only =True )
     def send_live_playlist(self, ch, source, playlist, head_only, cached=False):
         headers = {'X-SWR': 'HIT'} if cached else {}
+        scheme = self.headers.get('X-Forwarded-Proto', 'http').split(',')[0].strip().lower()
+        origin = f"{scheme}://{self.headers.get('Host', f'localhost:{server_port}')}"
         if ch.slug in active_backend_channels:
-            scheme = self.headers.get('X-Forwarded-Proto', 'http').split(',')[0].strip().lower()
-            origin = f"{scheme}://{self.headers.get('Host', f'localhost:{server_port}')}"
             with ch.lock:
                 previous = ch.timeline.source
                 source, playlist = ch.timeline.publish(source, playlist, self.live_request_started, origin)
                 upgraded = previous in ('jce', 'bk', 'engine') and ch.timeline.source == 'device'
             if upgraded:
                 log(f'[{ch.slug}] 直播播放列表已自动切换到高码率')
+        if JCE_PROXY_TS and source == 'jce' and playlist and '#EXTM3U' in playlist:
+            playlist = jce_proxy_playlist(playlist, origin)
         headers['X-YSP-Source'] = source
         self._send(200, playlist, 'application/vnd.apple.mpegurl', head_only=head_only, extra_headers=headers)
 
@@ -3561,6 +3956,43 @@ class Handler (BaseHTTPRequestHandler ):
         if path =='/favicon.ico':
             fav ='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text y=".9em" font-size="90">📺</text></svg>'
             self ._send (200 ,fav ,'image/svg+xml',head_only =head_only )
+            return 
+        if path .startswith ('/logos/')and path .endswith ('.png'):
+            fname =path [len ('/logos/'):]
+            if re .fullmatch (r'[a-z0-9-]+\.png',fname ):
+                logo_path =os .path .join (LOGOS_DIR ,fname )
+                if os .path .isfile (logo_path ):
+                    try :
+                        with open (logo_path ,'rb')as lf :
+                            logo_bytes =lf .read ()
+                        self ._send (200 ,logo_bytes ,'image/png',head_only =head_only )
+                    except OSError :
+                        self ._send (404 ,'not found\n',head_only =head_only )
+                    return 
+        if path .startswith ('/hsj_logo/')and path .endswith ('.png'):
+            fname =path [len ('/hsj_logo/'):]
+            hsj_logo =None 
+            if _hsj and _hsj .enabled ()and re .fullmatch (r'hsj_[0-9a-f]+\.png',fname ):
+                try :
+                    hsj_logo =_hsj .logo_bytes (fname [:-4 ])
+                except Exception :
+                    hsj_logo =None 
+            if hsj_logo :
+                self ._send (200 ,hsj_logo ,'image/png',head_only =head_only ,extra_headers ={'Cache-Control':'public, max-age=86400'})
+            else :
+                self ._send (404 ,'not found\n',head_only =head_only )
+            return 
+        if path =='/hsj_epg.xml':
+            hsj_epg =None 
+            if _hsj and _hsj .enabled ():
+                try :
+                    hsj_epg =_hsj .epg_xml ()
+                except Exception :
+                    hsj_epg =None 
+            if hsj_epg :
+                self ._send (200 ,hsj_epg ,'application/xml; charset=utf-8',head_only =head_only ,extra_headers ={'Cache-Control':'public, max-age=600'})
+            else :
+                self ._send (404 ,'not found\n',head_only =head_only )
             return 
         if path =='/health':
             now =time .time ()
@@ -3590,19 +4022,26 @@ class Handler (BaseHTTPRequestHandler ):
             },
             "channels":len (global_channel_dir .unique_channels ()),
             "ts_cache":cache_info ,
-            "routes":["/","/all.m3u","/diag","/health","/<channel>.m3u8","/proxy.ts"]
+            "huashijie":(_hsj .status ()if _hsj else {"provider":"huashijie","enabled":False}),
+            "zgst4k":(_zgst4k .status ()if _zgst4k else {"provider":"zgst4k","channels":0}),
+            "gehua":(_gehuaws .status ()if _gehuaws else {"provider":"gehua","channels":0}),
+            "routes":["/","/all.m3u","/overseas.m3u","/diag","/health","/<channel>.m3u8","/<channel>_alt.m3u8","/hsj_<id>.m3u8","/hsj_logo/<id>.png","/hsj_epg.xml","/hsj_s/<id>.ts","/hsj_l/<id>","/proxy.ts","/zgst4k_p/<id>.m3u8","/zgst4k_s/<id>.ts","/zgst4k_r/<slug>/<seg>.ts","/gehua_s/<id>.ts"]
             }
             self ._send (200 ,json .dumps (health_data ,ensure_ascii =False ,indent =2 ),'application/json; charset=utf-8',head_only =head_only )
             return 
         if path =='/all.m3u':
-            host =self .headers .get ('Host',f'localhost:{server_port }')
-            proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()or 'http'
+            host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
+            raw_proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()
+            proto =raw_proto if raw_proto in ('http','https')else 'http'
             qs =urllib .parse .parse_qs (parts .query )
             target_group =qs .get ('group',[None ])[0 ]
             k4_val =qs .get ('k4',['0'])[0 ].lower ()
             only_4k =k4_val in ('1','true','yes')
+            lines_mode =qs .get ('lines',['all'])[0 ].lower ()
+            hsj_on =qs .get ('hsj',['1'])[0 ].lower ()not in ('0','false','no','off')
+            include_hsj =bool (_hsj and _hsj .enabled ()and hsj_on and not only_4k and lines_mode not in ('main','0','no','off'))
             lines =[
-            '#EXTM3U url-tvg="https://epg.zsdc.eu.org/t.xml.gz,https://epg.pw/xmltv/epg_CN.xml.gz" x-tvg-url="https://epg.zsdc.eu.org/t.xml.gz"',
+            build_m3u_header (proto ,host ,include_hsj ),
             '#EXT-X-APTV-PREVIEW: FALSE',
             '#EXT-X-APTV-LATENCY: FALSE',
             '#EXT-X-APTV-LOGO: FALSE'
@@ -3612,6 +4051,8 @@ class Handler (BaseHTTPRequestHandler ):
                 name =ch_meta ['name']
                 grp =ch_meta ['group']
                 logo =ch_meta ['logo']
+                if logo .startswith ('/'):
+                    logo =f'{proto }://{host }{logo }'
                 tid =ch_meta ['tvg_id']
                 if target_group and target_group not in grp :
                     continue 
@@ -3622,6 +4063,27 @@ class Handler (BaseHTTPRequestHandler ):
                     attrs +=' catchup="append" catchup-days="7" catchup-source="?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}"'
                 lines .append (f'#EXTINF:-1{attrs },{name }')
                 lines .append (f'{proto }://{host }/{slug }.m3u8')
+            if not only_4k and (not target_group or target_group in '超高清'):
+                lines .extend (zgst4k_m3u_lines (proto ,host ))
+            if include_hsj :
+                lines .extend (huashijie_m3u_lines (proto ,host ,target_group ))
+            self ._send (200 ,'\n'.join (lines )+'\n','application/vnd.apple.mpegurl',head_only =head_only )
+            return 
+        if path =='/overseas.m3u':
+            if not _hsj or not _hsj .enabled ():
+                self ._send (404 ,'华视界线路未启用（需配置 YSP_HSJ_TOKEN）\n',head_only =head_only )
+                return 
+            host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
+            raw_proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()
+            proto =raw_proto if raw_proto in ('http','https')else 'http'
+            qs2 =urllib .parse .parse_qs (parts .query )
+            lines =[
+            build_m3u_header (proto ,host ,True ),
+            '#EXT-X-APTV-PREVIEW: FALSE',
+            '#EXT-X-APTV-LATENCY: FALSE',
+            '#EXT-X-APTV-LOGO: FALSE'
+            ]
+            lines .extend (huashijie_m3u_lines (proto ,host ,qs2 .get ('group',[None ])[0 ],overseas_only =True ))
             self ._send (200 ,'\n'.join (lines )+'\n','application/vnd.apple.mpegurl',head_only =head_only )
             return 
         if path =='/diag':
@@ -3648,6 +4110,15 @@ class Handler (BaseHTTPRequestHandler ):
             j_stats =global_jce_gate .stats ()
             j_cached =sum (1 for c in CHANNEL_MAP .values ()if c .jce_m3u8_url and now <c .jce_url_hard_expire )
             info .append (f"JCE 1080p 通道: 协议=iOS-50001, 活跃窗口缓存={j_cached }路, 排队={j_stats ['waiting']}, 冷却剩余={j_stats ['cooldown_rem_ms']}ms")
+            if _hsj :
+                _hsj_st =_hsj .status ()
+                info .append (f"华视界扩展线路: {'已启用' if _hsj_st ['enabled'] else '未配置 YSP_HSJ_TOKEN'}, 分组 {_hsj_st ['groups']} 个, 频道 {_hsj_st ['channels']} 路, 无信号隐藏 {_hsj_st ['dead_hidden']} 路, 台标 {_hsj_st .get ('logo_matched',0)} 路, 节目单 {_hsj_st .get ('epg_matched',0)} 路, 中转模式={_hsj_st .get ('relay_mode','off')}, 已屏蔽分组 {_hsj_st ['filtered_groups']} 个/频道 {_hsj_st ['filtered_channels']} 路, 错误={_hsj_st ['last_error'] or '无'}")
+            if _zgst4k :
+                _zg_st =_zgst4k .status ()
+                info .append (f"超高清分组: 卫视 4K {_zg_st ['channels']} 路 + 央视 4K/8K 3 路, 同频道多线路 {len (_zgst4k .alt_channel_list ())} 条, 上游地址={'正常' if _zg_st ['api_ok'] else '未就绪'}(缓存 {_zg_st ['api_age']}s), 近 2 分钟成功 {_zg_st ['recent_ok']} 路/失败 {_zg_st ['recent_err']} 路, RTMP 转封装 {_zg_st ['restream']} 路, 错误={_zg_st ['api_error'] or '无'}")
+            if _gehuaws :
+                _gh_st =_gehuaws .status ()
+                info .append (f"卫视歌华备用线路: 覆盖 {_gh_st ['channels']} 路卫视 (JCE→歌华→BK), 地址缓存 {_gh_st ['url_cached']} 路, 近 2 分钟成功 {_gh_st ['recent_ok']} 路/失败 {_gh_st ['recent_err']} 路, 分片缓存 {_gh_st ['seg_cache_mb']}MB, 错误={_gh_st ['last_error'] or '无'}")
             info .append (f"分片内存缓存: 条目={c_stats ['count']}, 占用={c_stats ['size_mb']}MB, 命中率={c_stats ['hit_rate']} (命中:{c_stats ['hits']}/未中:{c_stats ['misses']})")
             info .append ('--- 频道状态列表 ---')
             for ch_meta in global_channel_dir .unique_channels ():
@@ -3682,19 +4153,43 @@ class Handler (BaseHTTPRequestHandler ):
                 self ._send (400 ,f'{err }\n',head_only =head_only )
                 return 
             range_header =self .headers .get ('Range')
-            cached_item =global_ts_cache .get (real_url )if not range_header else None 
+            cached_item =global_ts_cache .get (real_url )
             if cached_item is not None :
                 cached_bytes ,cached_headers =cached_item 
+                total =len (cached_bytes )
+                rng =parse_ts_byte_range (range_header ,total )
+                if rng is False :
+                    try :
+                        self .send_response (416 )
+                        self .send_header ('Content-Range',f'bytes */{total }')
+                        self .send_header ('X-Cache','HIT-RAM')
+                        self .send_header ('Access-Control-Allow-Origin','*')
+                        self .end_headers ()
+                    except (BrokenPipeError ,ConnectionResetError ):
+                        pass 
+                    return 
+                if rng is None :
+                    out_bytes ,status =cached_bytes ,200 
+                else :
+                    s ,e =rng 
+                    out_bytes ,status =cached_bytes [s :e +1 ],206 
                 try :
-                    self .send_response (200 )
+                    self .send_response (status )
                     for k ,v in cached_headers .items ():
+                        kl =k .lower ()
+                        if kl in ('content-length','content-range','transfer-encoding'):
+                            continue 
                         self .send_header (k ,v )
+                    self .send_header ('Content-Length',str (len (out_bytes )))
+                    self .send_header ('Accept-Ranges','bytes')
+                    if status ==206 :
+                        self .send_header ('Content-Range',f'bytes {s }-{e }/{total }')
                     self .send_header ('X-Cache','HIT-RAM')
                     self .send_header ('Access-Control-Allow-Origin','*')
                     self .send_header ('Cache-Control','public, max-age=300')
                     self .end_headers ()
                     if not head_only :
-                        self .wfile .write (cached_bytes )
+                        self .wfile .write (out_bytes )
                     return 
                 except (BrokenPipeError ,ConnectionResetError ):
                     return 
@@ -3716,58 +4211,124 @@ class Handler (BaseHTTPRequestHandler ):
                 if parts_url .query :
                     target +='?'+parts_url .query 
                 extra ={}
-                if range_header :
-                    extra ['Range']=header_value_clean (range_header )
+                # 回源固定带 Range: bytes=0-：CDN 对带 Range 的请求走快路径（实测 ~0.1s），
+                # 对不带 Range 的完整 GET 有冷建连惩罚（实测 1.6~4.7s）。bytes=0- 返回整片 body
+                # （206 + Content-Range），仍可整片入缓存，再按客户端 Range 本地切片返回。
+                extra ['Range']='bytes=0-'
                 headers =_playback_request_headers (playback_headers ,extra )
                 headers ['Host']=host_header 
-                if is_https :
-                    conn =http .client .HTTPSConnection (host ,port ,timeout =30 ,context =ssl .create_default_context ())
-                else :
-                    conn =http .client .HTTPConnection (host ,port ,timeout =30 )
+                headers ['Connection']='keep-alive'  # 覆盖 _playback_request_headers 的 close，使连接池可复用
+                req_method ='HEAD'if head_only else 'GET'
+                pool_key =global_ts_conn_pool .key ('https'if is_https else 'http',host ,port )
+                conn =None ;resp =None 
+                for up_attempt in (0 ,1 ):
+                    conn =global_ts_conn_pool .acquire (pool_key ,30 ,is_https )
+                    try :
+                        conn .request (req_method ,target ,headers =headers )
+                        resp =conn .getresponse ()
+                        resp_headers_to_pass ={}
+                        for k ,v in resp .getheaders ():
+                            kl =k .lower ()
+                            if kl in ('content-type','content-range','accept-ranges','content-length','location'):
+                                resp_headers_to_pass [k ]=v 
+                        break 
+                    except (http .client .RemoteDisconnected ,http .client .BadStatusLine ,ConnectionResetError ,BrokenPipeError ):
+                        conn ._ysp_will_close =True 
+                        global_ts_conn_pool .release (pool_key ,conn ,False )
+                        conn =None 
+                        if up_attempt ==0 :
+                            continue 
+                        raise 
+                    except Exception :
+                        if conn is not None :
+                            conn ._ysp_will_close =True 
+                            global_ts_conn_pool .release (pool_key ,conn ,False )
+                        raise 
                 try :
-                    req_method ='HEAD'if head_only else 'GET'
-                    conn .request (req_method ,target ,headers =headers )
-                    resp =conn .getresponse ()
-                    resp_headers_to_pass ={}
-                    for k ,v in resp .getheaders ():
-                        kl =k .lower ()
-                        if kl in ('content-type','content-range','accept-ranges','content-length','location'):
-                            resp_headers_to_pass [k ]=v 
-                    self .send_response (resp .status )
+                    conn ._ysp_will_close =bool (getattr (resp ,'will_close',True ))
+                    upstream_len =0 
+                    cl_val =resp_headers_to_pass .get ('Content-Length')or resp_headers_to_pass .get ('content-length')
+                    if cl_val :
+                        try : upstream_len =int (cl_val )
+                        except ValueError : pass 
+                    if head_only :
+                        rng_head =parse_ts_byte_range (range_header ,upstream_len )if resp .status in (200 ,206)else None 
+                        if rng_head is False :
+                            self .send_response (416 )
+                            self .send_header ('Content-Range',f'bytes */{upstream_len }')
+                        else :
+                            self .send_response (resp .status )
+                            for k ,v in resp_headers_to_pass .items ():
+                                if k .lower ()=='content-range':continue 
+                                self .send_header (k ,v )
+                            if rng_head is not None :
+                                s ,e =rng_head 
+                                self .send_header ('Content-Range',f'bytes {s }-{e }/{upstream_len }')
+                                self .send_header ('Content-Length',str (e -s +1 ))
+                                self .send_header ('Accept-Ranges','bytes')
+                        self .send_header ('X-Cache','MISS-UPSTREAM')
+                        self .send_header ('Access-Control-Allow-Origin','*')
+                        self .send_header ('Cache-Control','public, max-age=300')
+                        self .end_headers ()
+                        return 
+                    if resp .status not in (200 ,206):
+                        self .send_response (resp .status )
+                        for k ,v in resp_headers_to_pass .items ():
+                            self .send_header (k ,v )
+                        self .send_header ('X-Cache','MISS-UPSTREAM')
+                        self .send_header ('Access-Control-Allow-Origin','*')
+                        self .send_header ('Cache-Control','public, max-age=300')
+                        self .end_headers ()
+                        while True :
+                            chunk =resp .read (262144 )
+                            if not chunk :break 
+                            self .wfile .write (chunk )
+                        return 
+                    body_buffer =bytearray ()
+                    is_oversized =False 
+                    while True :
+                        chunk =resp .read (262144 )
+                        if not chunk :break 
+                        if len (body_buffer )+len (chunk )<=35 *1024 *1024 :
+                            body_buffer .extend (chunk )
+                        else :
+                            is_oversized =True ;body_buffer .clear ();break 
+                    full_bytes =bytes (body_buffer )
+                    total =len (full_bytes )
+                    if not is_oversized and full_bytes and (upstream_len ==0 or total ==upstream_len ):
+                        global_ts_cache .set (real_url ,full_bytes ,resp_headers_to_pass )
+                    rng =parse_ts_byte_range (range_header ,total )
+                    if rng is False :
+                        self .send_response (416 )
+                        self .send_header ('Content-Range',f'bytes */{total }')
+                        self .send_header ('X-Cache','MISS-UPSTREAM')
+                        self .send_header ('Access-Control-Allow-Origin','*')
+                        self .end_headers ()
+                        return 
+                    if rng is None :
+                        out_bytes ,status =full_bytes ,200 
+                    else :
+                        s ,e =rng 
+                        out_bytes ,status =full_bytes [s :e +1 ],206 
+                    self .send_response (status )
                     for k ,v in resp_headers_to_pass .items ():
+                        kl =k .lower ()
+                        if kl in ('content-length','content-range','transfer-encoding'):
+                            continue 
                         self .send_header (k ,v )
+                    self .send_header ('Content-Length',str (len (out_bytes )))
+                    self .send_header ('Accept-Ranges','bytes')
+                    if status ==206 :
+                        self .send_header ('Content-Range',f'bytes {s }-{e }/{total }')
                     self .send_header ('X-Cache','MISS-UPSTREAM')
                     self .send_header ('Access-Control-Allow-Origin','*')
                     self .send_header ('Cache-Control','public, max-age=300')
                     self .end_headers ()
-                    if not head_only :
-                        body_buffer =bytearray ()
-                        is_oversized =False 
-                        expected_len =None 
-                        cl_val =resp_headers_to_pass .get ('Content-Length')or resp_headers_to_pass .get ('content-length')
-                        if cl_val :
-                            try :
-                                expected_len =int (cl_val )
-                                if expected_len >35 *1024 *1024 :
-                                    is_oversized =True 
-                            except ValueError :
-                                pass 
-                        while True :
-                            chunk =resp .read (262144 )
-                            if not chunk :
-                                break 
-                            self .wfile .write (chunk )
-                            if resp .status ==200 and not is_oversized :
-                                if len (body_buffer )+len (chunk )<=35 *1024 *1024 :
-                                    body_buffer .extend (chunk )
-                                else :
-                                    is_oversized =True 
-                                    body_buffer .clear ()
-                        if resp .status ==200 and not is_oversized and body_buffer :
-                            if expected_len is None or len (body_buffer )==expected_len :
-                                global_ts_cache .set (real_url ,bytes (body_buffer ),resp_headers_to_pass )
+                    if out_bytes :
+                        self .wfile .write (out_bytes )
                 finally :
-                    conn .close ()
+                    if conn is not None :
+                        global_ts_conn_pool .release (pool_key ,conn ,not is_oversized if 'is_oversized'in locals ()else True )
             except (BrokenPipeError ,ConnectionResetError ):
                 pass 
             except Exception as e :
@@ -3796,16 +4357,161 @@ class Handler (BaseHTTPRequestHandler ):
             except Exception as e :
                 self ._send (502 ,f'engine proxy error: {e }\n',head_only =head_only )
             return 
+        m_zg_p =re .match (r'^/zgst4k_p/([0-9a-f]{16})\.m3u8$',path )
+        if m_zg_p :
+            if not _zgst4k :
+                self ._send (404 ,'超高清线路未启用\n',head_only =head_only )
+                return 
+            host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
+            raw_proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()
+            proto =raw_proto if raw_proto in ('http','https')else 'http'
+            try :
+                pl =_zgst4k .relay_playlist_token (m_zg_p .group (1 ),proto ,host )
+            except Exception as e :
+                self ._send (502 ,f'超高清线路暂不可用: {e }\n',head_only =head_only )
+                return 
+            self ._send (200 ,pl ,'application/vnd.apple.mpegurl',head_only =head_only ,extra_headers ={'X-YSP-Source':'zgst4k'})
+            return 
+        m_zg_s =re .match (r'^/zgst4k_s/([0-9a-f]{16})\.ts$',path )
+        if m_zg_s :
+            if not _zgst4k :
+                self ._send (404 ,'not found\n',head_only =head_only )
+                return 
+            try :
+                res =_zgst4k .relay_segment (m_zg_s .group (1 ),self .headers .get ('Range'))
+            except Exception as e :
+                self ._send (502 ,f'超高清分片暂不可用: {e }\n',head_only =head_only )
+                return 
+            if not res :
+                self ._send (404 ,'not found\n',head_only =head_only )
+                return 
+            st ,ctype ,data ,extra =res 
+            self ._send (st ,data ,ctype ,head_only =head_only ,extra_headers =extra )
+            return 
+        m_zg_r =re .match (r'^/zgst4k_r/([a-z0-9]+)/(seg_\d{5}\.ts)$',path )
+        if m_zg_r :
+            data =_zgst4k .restream_segment (m_zg_r .group (1 ),m_zg_r .group (2 ))if _zgst4k else None 
+            if data is None :
+                self ._send (404 ,'not found\n',head_only =head_only )
+                return 
+            self ._send (200 ,data ,'video/mp2t',head_only =head_only )
+            return 
+        m_gh_s =re .match (r'^/gehua_s/([0-9a-f]{16})\.ts$',path )
+        if m_gh_s :
+            if not _gehuaws :
+                self ._send (404 ,'not found\n',head_only =head_only )
+                return 
+            try :
+                res =_gehuaws .segment (m_gh_s .group (1 ),self .headers .get ('Range'))
+            except Exception as e :
+                self ._send (502 ,f'歌华备用线路分片暂不可用: {e }\n',head_only =head_only )
+                return 
+            if not res :
+                self ._send (404 ,'not found\n',head_only =head_only )
+                return 
+            st ,ctype ,data ,extra =res 
+            self ._send (st ,data ,ctype ,head_only =head_only ,extra_headers =extra )
+            return 
+        m_hsj =re .match (r'^/(hsj_[0-9a-f]+)\.m3u8$',path )
+        if m_hsj :
+            if not _hsj or not _hsj .enabled ():
+                self ._send (404 ,'华视界线路未启用（需配置 YSP_HSJ_TOKEN）\n',head_only =head_only )
+                return 
+            hsj_slug =m_hsj .group (1 )
+            host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
+            raw_proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()
+            proto =raw_proto if raw_proto in ('http','https')else 'http'
+            if _hsj .should_relay (hsj_slug ):
+                try :
+                    relayed =_hsj .relay_playlist (hsj_slug ,proto ,host )
+                except Exception :
+                    relayed =None 
+                if relayed :
+                    self ._send (200 ,relayed ,'application/vnd.apple.mpegurl',head_only =head_only ,extra_headers ={'X-YSP-Source':'huashijie-relay'})
+                    return 
+            try :
+                target_hsj =_hsj .resolve (hsj_slug )
+            except Exception as e :
+                self ._send (502 ,f'华视界线路暂不可用: {e }\n',head_only =head_only )
+                return 
+            self ._send (302 ,'' ,'text/plain; charset=utf-8',head_only =head_only ,extra_headers ={'Location':target_hsj ,'X-YSP-Source':'huashijie','Cache-Control':'no-store'})
+            return 
+        m_hsj_seg =re .match (r'^/hsj_s/([0-9a-f]{16})\.ts$',path )
+        if m_hsj_seg :
+            if not _hsj or not _hsj .enabled ():
+                self ._send (404 ,'华视界线路未启用（需配置 YSP_HSJ_TOKEN）\n',head_only =head_only )
+                return 
+            seg_bytes =_hsj .relay_segment (m_hsj_seg .group (1 ))
+            if seg_bytes is None :
+                self ._send (404 ,'not found\n',head_only =head_only )
+                return 
+            self ._send (200 ,seg_bytes ,'video/mp2t',head_only =head_only ,extra_headers ={'Cache-Control':'no-store'})
+            return 
+        m_hsj_live =re .match (r'^/hsj_l/([0-9a-f]{16})$',path )
+        if m_hsj_live :
+            if not _hsj or not _hsj .enabled ():
+                self ._send (404 ,'华视界线路未启用（需配置 YSP_HSJ_TOKEN）\n',head_only =head_only )
+                return
+            stream ,_declared =_hsj .relay_stream (m_hsj_live .group (1))
+            if stream is None :
+                self ._send (404 ,'not found\n',head_only =head_only )
+                return
+            try :
+                self .send_response (200 )
+                self .send_header ('Content-Type','video/mp2t')
+                self .send_header ('Access-Control-Allow-Origin','*')
+                self .send_header ('Cache-Control','no-store')
+                self .send_header ('X-YSP-Source','huashijie-relay')
+                self .send_header ('Transfer-Encoding','chunked')
+                self .end_headers ()
+                if not head_only :
+                    for chunk in stream :
+                        if not chunk :
+                            continue
+                        self .wfile .write (('%x\r\n'%len (chunk )).encode ('ascii'))
+                        self .wfile .write (chunk )
+                        self .wfile .write (b'\r\n')
+                        self .wfile .flush ()
+                    self .wfile .write (b'0\r\n\r\n')
+                    self .wfile .flush ()
+            except (BrokenPipeError ,ConnectionResetError ,OSError ):
+                pass
+            return
         m =re .match (r'^/([\w-]+)\.m3u8$',path )
         if m :
             self.live_request_started = time.monotonic_ns()
             raw_slug =normalize_channel (m .group (1 ))
             canonical =ALIAS_MAP .get (raw_slug ,raw_slug )
             ch =get_channel_instance (canonical )
+            if not ch and _zgst4k and _zgst4k .is_alt_channel (canonical ):
+                host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
+                raw_proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()
+                proto =raw_proto if raw_proto in ('http','https')else 'http'
+                try :
+                    pl =_zgst4k .relay_playlist_alt (canonical ,proto ,host )
+                except Exception as e :
+                    self ._send (502 ,f'超高清备用线路暂不可用: {e }\n',head_only =head_only )
+                    return 
+                self ._send (200 ,pl ,'application/vnd.apple.mpegurl',head_only =head_only ,extra_headers ={'X-YSP-Source':'zgst4k-alt'})
+                return 
+            if not ch and _zgst4k and _zgst4k .is_channel (canonical ):
+                host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
+                raw_proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()
+                proto =raw_proto if raw_proto in ('http','https')else 'http'
+                try :
+                    pl =_zgst4k .relay_playlist (canonical ,proto ,host )
+                except Exception as e :
+                    self ._send (502 ,f'超高清线路暂不可用: {e }\n',head_only =head_only )
+                    return 
+                self ._send (200 ,pl ,'application/vnd.apple.mpegurl',head_only =head_only ,extra_headers ={'X-YSP-Source':'zgst4k'})
+                return 
             if not ch :
                 self ._send (404 ,'未知频道\n',head_only =head_only )
                 return 
             proto =self .headers .get ('X-Forwarded-Proto','http').split (',')[0 ].strip ().lower ()or 'http'
+            # 记录客户端访问用的 Host/协议，供歌华备用线路改写分片地址使用
+            ch .req_host =header_value_clean (self .headers .get ('Host',f'localhost:{server_port }')).strip ()or f'localhost:{server_port }'
+            ch .req_proto =proto if proto in ('http','https')else 'http'
             if catchup_times and (canonical in TIMESHIFT_SUPPORTED ):
                 start_ts ,end_ts =catchup_times 
                 try :
@@ -3816,6 +4522,14 @@ class Handler (BaseHTTPRequestHandler ):
                     return
                 except Exception as e :
                     log (f'[{canonical }] 时移获取失败: {e }，回退直播',min_interval =10.0 )
+            # cctv6 的伴生引擎线路走移动 CDN（YiDong, encrypt=0）是干净的直播流，
+            # 比 JCE 时移更实时、也不占用 JCE 的 IP 限流配额，优先使用；引擎不可用时再走 JCE。
+            if canonical == 'cctv6':
+                host =self .headers .get ('Host',f'localhost:{server_port }')
+                upstream_pl =fetch_upstream_engine_playlist (canonical ,host ,proto )
+                if upstream_pl and '#EXTM3U'in upstream_pl :
+                    self.send_live_playlist(ch, 'engine', upstream_pl, head_only)
+                    return 
             if canonical in active_backend_channels and resolver_ready ()and (resolver is not None ):
                 if not resolver .is_channel_in_cooldown (canonical ):
                     try :
@@ -3849,11 +4563,25 @@ class Handler (BaseHTTPRequestHandler ):
                 cached_age =now_ts -ch .last_built_time 
                 refresh_thread_alive =bool(ch.thread and ch.thread.is_alive())
                 refresh_recent =bool(ch.last_ok and (now_ts - ch.last_ok) <= max(10.0, REFRESH_INTERVAL * 2.5))
-            # 只复用仍在后台持续刷新的新鲜播放列表。
+            # 只复用仍在后台持续刷新的播放列表。
             # 空闲线程已退出或上游刷新停滞时，不能把旧 m3u8 直接交给首次播放请求；
             # 否则首次点击拿到过期分片，第二次重试才触发真正拉流。
-            if (cached_pl and cached_age <5.0 and refresh_thread_alive and refresh_recent
+            #
+            # stale-while-revalidate：播放器每几秒重拉一次 m3u8，若缓存稍旧就掉进
+            # ensure_channel 的 coalesce_refresh 同步等待，正好卡在 JCE 全局闸门(约10s)上，
+            # 表现为「播几十秒转圈几秒」。把可复用窗口放宽到 YSP_PLAYLIST_SWR_AGE(默认12s)，
+            # 并在缓存偏旧时异步触发一次后台刷新（先用旧列表、后台换新），播放器请求不再阻塞。
+            try :
+                swr_age =float (os .environ .get ('YSP_PLAYLIST_SWR_AGE','12.0'))
+            except (TypeError ,ValueError ):
+                swr_age =12.0 
+            if swr_age <5.0 :
+                swr_age =5.0 
+            if (cached_pl and cached_age <swr_age and refresh_thread_alive and refresh_recent
                     and '#EXTM3U' in cached_pl):
+                if cached_age >3.0 and 'trigger_background_refresh'in globals ():
+                    # 旧列表先返回给播放器，后台异步换新鲜列表；trigger 内部按 slug 去重
+                    trigger_background_refresh (ch )
                 self.send_live_playlist(ch, cached_source, cached_pl, head_only, cached=True)
                 return 
             ch .register_client (self .connection )
@@ -4006,6 +4734,11 @@ def main ():
         log (f'[系统] 持久化存储目录: {data_dir } (读写权限正常)')
     except OSError as e :
         log (f'[系统] 警告: 持久化目录 {data_dir } 写入受限 ({e })，状态将保持内存模式')
+    if _hsj and hasattr (_hsj ,'set_cache_dir'):
+        try :
+            _hsj .set_cache_dir (os .path .join (data_dir ,'hsj-cache'))
+        except Exception :
+            pass 
     _ ,jce_from_disk =init_jce_identity (data_dir )
     log (f"[系统] JCE 1080p 身份就绪: iOS 50001 ({'已加载持久化状态'if jce_from_disk else '已生成新设备状态'}, 窗口复用 14m)")
     global active_backend_channels 
@@ -4039,6 +4772,10 @@ def main ():
         resolver .start_refresh_worker ()
         threading .Thread (target =init_resolver ,daemon =True ,name ='engine-init').start ()
     srv =ThreadingHTTPServer ((args .bind ,args .port ),Handler )
+    if _hsj and _hsj .enabled ():
+        threading .Thread (target =getattr (_hsj ,'warm',_hsj .catalog ),daemon =True ,name ='hsj-catalog').start ()
+    if _zgst4k :
+        threading .Thread (target =_zgst4k .warm ,daemon =True ,name ='zgst4k-warm').start ()
     channels_count =len (global_channel_dir .unique_channels ())
     c_yangshi =len ([c for c in global_channel_dir .unique_channels ()if c ['group']=='央视'])
     c_weishi =len ([c for c in global_channel_dir .unique_channels ()if c ['group']=='卫视'])
@@ -4047,6 +4784,12 @@ def main ():
 
     log ('====================================================================')
     log (f'ysp-live {__version__} 启动成功: {channels_count } 个独立频道 (央视 {c_yangshi } 路, 卫视 {c_weishi } 路)')
+    if _hsj :
+        log ('华视界扩展线路: '+('已启用 (随 /all.m3u 输出, 海外分组独立订阅 /overseas.m3u, ?hsj=0 可关闭)' if _hsj .enabled () else '未配置 (设置 YSP_HSJ_TOKEN 后启用)'))
+    if _zgst4k :
+        log (f'超高清分组: 已启用 (随 /all.m3u 输出在卫视之后, 央视 4K/8K 3 路 + 卫视 4K {len (_zgst4k .channel_list ())} 路 + 同频道多线路 {len (_zgst4k .alt_channel_list ())} 条, ?group=超高清 可单独订阅)')
+    if _gehuaws :
+        log (f'卫视备用线路: 歌华已启用 (覆盖 {len (_gehuaws .CHANNELS )} 路卫视, 线路优先级 JCE 主线路 → 歌华备用 → BK 兜底; JCE 限流/失败自动切歌华)')
     log (f'全频道订阅:   http://localhost:{args .port }/all.m3u')
     log (f'系统健康度:   http://localhost:{args .port }/health')
     log (f'实时诊断日志: http://localhost:{args .port }/diag')
@@ -4064,3 +4807,4 @@ def main ():
         stop_companion_engine ()
 if __name__ =='__main__':
     main ()
+

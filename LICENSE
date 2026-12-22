@@ -1,0 +1,41 @@
+MIT License
+
+Copyright (c) 2026 tmxk2020
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+Source code and third-party content are separate
+源码与第三方内容相互独立
+--------------------------------------------------------------------------------
+
+This project is a live-stream gateway framework only. It does not host, store,
+reproduce, or provide any third-party live-stream content, and grants no rights
+to any such content. The MIT license above covers only the original source code
+of this project, not any third-party stream addresses, signals, or programs that
+users may configure it to access. Users must obtain proper authorization for any
+content they access and comply with the laws of their jurisdiction and the terms
+of the relevant content providers. The author is not responsible for the
+legality, accuracy, or continued availability of any third-party content.
+
+本项目仅为直播网关技术框架，不托管、不存储、不复制、不提供任何第三方直播内容，
+也不对任何此类内容授予任何权利。上述 MIT 许可仅覆盖本项目的原创源代码，不涵盖
+用户可能配置访问的任何第三方直播地址、信号或节目。用户须自行确保对所访问内容
+拥有合法授权，并遵守所在地法律法规及相关内容提供方的服务条款。作者不对任何
+第三方内容的合法性、准确性或持续可用性负责。
