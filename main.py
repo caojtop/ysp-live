@@ -15,65 +15,34 @@ def _load_hongkong() -> ModuleType:
     return module
 
 
-def _ch_get(ch, *keys, default=""):
-    if isinstance(ch, dict):
-        for key in keys:
-            val = ch.get(key)
-            if val is not None and str(val).strip() != "":
-                return val
-    else:
-        for key in keys:
-            try:
-                val = getattr(ch, key)
-                if val is not None and str(val).strip() != "":
-                    return val
-            except AttributeError:
-                continue
-    return default
-
-
-def _get_channels_from_module(module: ModuleType):
-    for func_name in ["get_hongkong_channels", "get_channels", "get_channel_list"]:
-        if hasattr(module, func_name):
-            func = getattr(module, func_name)
-            if callable(func):
-                return func()
-    for var_name in ["CHANNELS", "channels", "channel_list"]:
-        if hasattr(module, var_name):
-            data = getattr(module, var_name)
-            if isinstance(data, (list, tuple)):
-                return list(data)
-    raise AttributeError("无法从 hongkong.py 读取频道列表")
-
-
 # ========== 配置区 ==========
+# 直播流地址前缀
+LIVE_URL_PREFIX = "https://live.fengshows.com/fhd/"
+
 # EPG源列表（按优先级排序）
 EPG_SOURCE_LIST = [
     "https://epg.wwwsta.com/download/hongkong.xml",
     "https://epg.pw/xmltv/epg.xml",
-    "https://live.fanmingming.cn/e.xml",
-    "http://epg.112114.xyz/epg.xml",
 ]
-EPG_CHECK_TIMEOUT = 5
+EPG_CHECK_TIMEOUT = 8
 
-# 凤凰三台 slug 与 万维EPG频道ID 精准映射
+# 频道slug 与 万维EPG频道ID 精准映射
 EPG_ID_MAP = {
     "fsinfo": "625",       # 凤凰资讯台
     "fschinese": "628",    # 凤凰中文台
     "fshongkong": "1731"   # 凤凰香港台
 }
-
-# 凤凰直播流地址前缀（播放地址 = 前缀 + live_id + 后缀）
-LIVE_URL_PREFIX = "https://live.fengshows.com/fhd/"
-# ========================================
+# ========================
 
 
 def _check_epg_alive(url: str) -> bool:
+    """改用GET请求检测，避免HEAD被拦截导致误判"""
     try:
-        req = Request(url, method="HEAD")
+        req = Request(url, method="GET")
         req.add_header("User-Agent", "Mozilla/5.0 (compatible; EPG-Checker)")
+        req.add_header("Range", "bytes=0-1023")  # 只读取前1KB，速度快
         resp = urlopen(req, timeout=EPG_CHECK_TIMEOUT)
-        return resp.status == 200
+        return resp.status in (200, 206)
     except Exception:
         return False
 
@@ -93,9 +62,9 @@ def _get_first_alive_epg() -> str:
 # 启动时选定EPG源
 CURRENT_EPG_URL = _get_first_alive_epg()
 
-# 加载频道数据
+# 加载频道数据（精准取列表）
 HK_MODULE = _load_hongkong()
-CHANNELS = _get_channels_from_module(HK_MODULE)
+CHANNELS = HK_MODULE.get_hongkong_channels()
 
 
 class LiveHandler(BaseHTTPRequestHandler):
@@ -114,17 +83,18 @@ class LiveHandler(BaseHTTPRequestHandler):
             lines = ["#EXTM3U"]
 
         for ch in CHANNELS:
-            slug = _ch_get(ch, "slug", "id")
-            name = _ch_get(ch, "name", "title")
-            group = _ch_get(ch, "group", default="香港")
-            live_id = _ch_get(ch, "live_id")
-            ext = _ch_get(ch, "ext", default=".flv")
-
-            # 拼接真实播放地址
+            # 精准按键取值，完全匹配你的字典结构
+            slug = ch["slug"]
+            name = ch["name"]
+            group = ch.get("group", "香港")
+            live_id = ch["live_id"]
+            ext = ch.get("ext", ".flv")
+            
+            # 拼接完整播放地址
             stream_url = f"{LIVE_URL_PREFIX}{live_id}{ext}"
-
-            # EPG频道ID：优先用映射表，没有就用频道自带的tvg_id
-            tvg_id = EPG_ID_MAP.get(slug, _ch_get(ch, "tvg_id", slug))
+            
+            # EPG匹配
+            tvg_id = EPG_ID_MAP.get(slug, slug)
             
             lines.append(f'#EXTINF:-1 tvg-id="{tvg_id}" group-title="{group}",{name}')
             lines.append(stream_url)
@@ -158,6 +128,9 @@ def main() -> int:
     else:
         print("当前EPG: 无可用源")
     print(f"已加载频道数: {len(CHANNELS)}")
+    # 打印频道确认信息
+    for ch in CHANNELS:
+        print(f"  - {ch['name']} ({ch['slug']})")
     print("="*50)
     try:
         server.serve_forever()
